@@ -1,0 +1,221 @@
+# Climate imputation
+
+Starting point: `dengue_clean` (one row per municipality-week, with `geocode`,
+`SE` and the six climate variables).
+
+Findings from the NA analysis:
+
+- climate variables go missing **together** (whole weather record missing);
+- missingness is 4-12% per year until 2023 (peak in 2017), almost zero from 2024;
+- no municipality is entirely missing, but 201 have more than half of the
+  series missing, and 190 of them are in Piaui (UF 22), so a state-level mean
+  would not work there.
+
+Strategy, applied in order (each tier only fills what is still missing):
+
+1. **Temporal**: linear interpolation within the municipality, gaps up to
+   `MAX_GAP_WEEKS` weeks.
+2. **Spatial**: inverse-distance weighted mean of the `K_NEIGHBOURS` nearest
+   municipalities (any state, within `MAX_DIST_KM`) in the **same week**.
+3. **Climatology**: mean of the municipality for the same week of the year,
+   computed on observed values only.
+
+`climate_source` records which tier filled each row.
+
+```{r imputation-packages}
+library(tidyverse)
+library(here)
+library(zoo)    # na.approx()
+library(RANN)   # nn2(): fast nearest neighbours  -> install.packages("RANN")
+```
+
+```{r imputation-parameters}
+climate_vars <- c("tempmin", "tempmed", "tempmax", "umidmin", "umidmed", "umidmax")
+
+MAX_GAP_WEEKS <- 4     # tier 1: longest gap filled by interpolation
+K_NEIGHBOURS  <- 10    # tier 2: neighbours considered
+MAX_DIST_KM   <- 200   # tier 2: ignore neighbours further than this
+CLIM_END_YEAR <- max(dengue_clean$SE %/% 100)  # tier 3: last year used for the
+                                               # climatology (set it to the last
+                                               # training year for the forecast)
+
+has_na <- function(d) rowSums(is.na(d[climate_vars])) > 0
+```
+
+## Municipality coordinates
+
+Same source used in the download script (cached locally after the first run).
+
+```{r coordinates}
+coords_file <- here("data", "raw", "municipios_coords.csv")
+
+if (!file.exists(coords_file)) {
+  read_csv(
+    "https://raw.githubusercontent.com/kelvins/municipios-brasileiros/main/csv/municipios.csv",
+    show_col_types = FALSE
+  ) |>
+    transmute(geocode = as.integer(codigo_ibge), lat = latitude, lon = longitude) |>
+    write_csv(coords_file)
+}
+
+coords <- read_csv(coords_file, show_col_types = FALSE) |>
+  semi_join(distinct(dengue_clean, geocode), by = "geocode")
+
+# Municipalities in our data without coordinates (should be 0)
+dengue_clean |> distinct(geocode) |> anti_join(coords, by = "geocode") |> nrow()
+```
+
+## Tier 0: starting point
+
+```{r tier0}
+dengue_imp <- dengue_clean |>
+  arrange(geocode, SE)
+
+dengue_imp$climate_source <- if_else(has_na(dengue_imp), NA_character_, "observed")
+
+count(dengue_imp, climate_source)
+```
+
+## Tier 1: temporal interpolation (short gaps)
+
+```{r tier1}
+# na.approx() needs at least two non-missing values
+interp_short <- function(x) {
+  if (sum(!is.na(x)) < 2) return(x)
+  na.approx(x, maxgap = MAX_GAP_WEEKS, na.rm = FALSE)
+}
+
+dengue_imp <- dengue_imp |>
+  group_by(geocode) |>
+  mutate(across(all_of(climate_vars), interp_short)) |>
+  ungroup()
+
+filled <- is.na(dengue_imp$climate_source) & !has_na(dengue_imp)
+dengue_imp$climate_source[filled] <- "temporal"
+
+count(dengue_imp, climate_source)
+```
+
+## Tier 2: spatial nearest neighbours (same week)
+
+Coordinates are converted to 3D points on the unit sphere, so that Euclidean
+nearest neighbours are also the nearest on the Earth's surface; the chord
+distance is then converted to kilometres.
+
+```{r neighbours}
+to_xyz <- function(lat, lon) {
+  lat <- lat * pi / 180
+  lon <- lon * pi / 180
+  cbind(cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat))
+}
+
+xyz <- to_xyz(coords$lat, coords$lon)
+nn  <- nn2(xyz, xyz, k = K_NEIGHBOURS + 1)   # first neighbour is the point itself
+
+neighbours <- tibble(
+  geocode   = rep(coords$geocode, times = K_NEIGHBOURS),
+  neighbour = coords$geocode[as.vector(nn$nn.idx[, -1])],
+  dist_km   = 2 * 6371 * asin(as.vector(nn$nn.dists[, -1]) / 2)
+) |>
+  filter(dist_km <= MAX_DIST_KM) |>
+  mutate(w = 1 / pmax(dist_km, 1)^2)          # inverse distance squared
+
+summary(neighbours$dist_km)
+```
+
+```{r tier2}
+missing_rows <- dengue_imp |>
+  filter(has_na(dengue_imp)) |>
+  select(geocode, SE)
+
+knn_values <- missing_rows |>
+  inner_join(neighbours, by = "geocode", relationship = "many-to-many") |>
+  inner_join(
+    dengue_imp |> select(neighbour = geocode, SE, all_of(climate_vars)),
+    by = c("neighbour", "SE")
+  ) |>
+  group_by(geocode, SE) |>
+  summarise(
+    across(all_of(climate_vars),
+           ~ sum(w * .x, na.rm = TRUE) / sum(w * !is.na(.x)),
+           .names = "{.col}_knn"),
+    .groups = "drop"
+  ) |>
+  mutate(across(ends_with("_knn"), ~ if_else(is.nan(.x), NA_real_, .x)))
+
+dengue_imp <- dengue_imp |> left_join(knn_values, by = c("geocode", "SE"))
+
+for (v in climate_vars) {
+  dengue_imp[[v]] <- coalesce(dengue_imp[[v]], dengue_imp[[paste0(v, "_knn")]])
+}
+dengue_imp <- dengue_imp |> select(-ends_with("_knn"))
+
+filled <- is.na(dengue_imp$climate_source) & !has_na(dengue_imp)
+dengue_imp$climate_source[filled] <- "spatial"
+
+count(dengue_imp, climate_source)
+```
+
+## Tier 3: climatology (whatever is left)
+
+Computed on the **raw** observed values (`dengue_clean`), not on imputed ones.
+
+```{r tier3}
+climatology <- dengue_clean |>
+  filter(SE %/% 100 <= CLIM_END_YEAR) |>
+  mutate(week = SE %% 100) |>
+  group_by(geocode, week) |>
+  summarise(across(all_of(climate_vars), ~ mean(.x, na.rm = TRUE), .names = "{.col}_clim"),
+            .groups = "drop") |>
+  mutate(across(ends_with("_clim"), ~ if_else(is.nan(.x), NA_real_, .x)))
+
+dengue_imp <- dengue_imp |>
+  mutate(week = SE %% 100) |>
+  left_join(climatology, by = c("geocode", "week"))
+
+for (v in climate_vars) {
+  dengue_imp[[v]] <- coalesce(dengue_imp[[v]], dengue_imp[[paste0(v, "_clim")]])
+}
+dengue_imp <- dengue_imp |> select(-ends_with("_clim"), -week)
+
+filled <- is.na(dengue_imp$climate_source) & !has_na(dengue_imp)
+dengue_imp$climate_source[filled] <- "climatology"
+
+dengue_imp <- dengue_imp |>
+  mutate(
+    climate_source  = replace_na(climate_source, "not_imputed"),
+    climate_imputed = climate_source != "observed"
+  )
+```
+
+## Checks
+
+```{r checks}
+# How each row got its climate values
+dengue_imp |>
+  count(climate_source) |>
+  mutate(pct = round(100 * n / sum(n), 2))
+
+# Remaining NAs (should be 0 or very close)
+dengue_imp |> summarise(across(all_of(climate_vars), ~ sum(is.na(.x))))
+
+# Piaui: where did its values come from?
+dengue_imp |>
+  filter(substr(as.character(geocode), 1, 2) == "22") |>
+  count(climate_source) |>
+  mutate(pct = round(100 * n / sum(n), 1))
+
+# Internal consistency after imputation: min <= mean <= max
+dengue_imp |>
+  summarise(
+    temp_inconsistent  = sum(tempmin > tempmed | tempmed > tempmax, na.rm = TRUE),
+    humid_inconsistent = sum(umidmin > umidmed | umidmed > umidmax, na.rm = TRUE)
+  )
+
+# Same number of rows as before (joins must not duplicate rows)
+stopifnot(nrow(dengue_imp) == nrow(dengue_clean))
+```
+
+```{r save-imputed}
+saveRDS(dengue_imp, here("data", "processed", "dengue_clean_imputed.rds"))
+```

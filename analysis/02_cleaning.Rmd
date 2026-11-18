@@ -1,0 +1,256 @@
+---
+title: "02 - Data cleaning"
+author: "Predictive Methods group"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+---
+
+This notebook contains **only the cleaning decisions**. It goes from the raw
+combined file `infodengue_dengue.rds` to the modelling dataset `dengue_clean`,
+saved as `data/processed/dengue_clean.rds`.
+
+The diagnostics that motivate each decision (missing values, extreme values,
+coverage, ...) are in `analysis/eda.Rmd`.
+
+The script version is regenerated with:
+
+```r
+knitr::purl("analysis/02_cleaning.Rmd", output = "R/02_cleaning.R", documentation = 2)
+```
+
+Pipeline:
+
+1. Drop empty, technical, leakage and constant columns.
+2. Drop the last provisional weeks.
+3. Out-of-range and inconsistent climate values -> NA.
+4. Flag the rows whose climate will be imputed.
+5. Impute climate using **past information only** (no look-ahead bias):
+   short gaps (LOCF), climatology of earlier years, state mean, national mean.
+6. Checks and save.
+
+```{r setup, message = FALSE, warning = FALSE}
+library(tidyverse)
+library(here)
+library(zoo)         # na.locf()
+library(data.table)  # fast grouped operations for the imputation
+```
+
+## Parameters
+
+```{r parameters}
+climate_vars <- c("tempmin", "tempmed", "tempmax", "umidmin", "umidmed", "umidmax")
+temp_vars    <- c("tempmin", "tempmed", "tempmax")
+humid_vars   <- c("umidmin", "umidmed", "umidmax")
+
+TEMP_RANGE          <- c(-5, 45)   # Brazil: record high ~45 °C, lows just below 0 in the South
+HUMID_RANGE         <- c(0, 100)   # relative humidity, percent
+N_PROVISIONAL_WEEKS <- 4           # most recent weeks, late notifications still arriving
+MAX_GAP_WEEKS       <- 4           # longest gap filled by last observation carried forward
+```
+
+## Import
+
+```{r import}
+dengue_raw <- readRDS(here("data", "processed", "infodengue_dengue.rds"))
+dim(dengue_raw)
+```
+
+## 1. Column selection
+
+| Group | Columns | Decision |
+|---|---|---|
+| Entirely empty | `casprov_est`, `casprov_est_min`, `casprov_est_max`, `casconf` | drop |
+| Technical | `id`, `Localidade_id`, `versao_modelo`, `tweet`, `municipio_geocodigo` | drop |
+| Derived from cases (leakage) | `Rt`, `p_rt1`, `nivel`, `nivel_inc`, `transmissao`, `notif_accum_year`, `casos_est`, `casos_est_min/max` | drop |
+| Constant | `disease` | drop |
+| Climate receptivity | `receptivo` | dropped from the baseline for simplicity |
+
+Instead of listing what to drop, we keep the columns we need: anything new
+returned by the API is ignored. Helper columns are added for later use.
+
+```{r columns}
+dengue_clean <- dengue_raw |>
+  select(geocode, municipio_nome, SE, data_iniSE, casos, pop, all_of(climate_vars)) |>
+  mutate(
+    uf_code = as.integer(geocode %/% 100000),  # first 2 digits of the IBGE code = state
+    year    = as.integer(SE %/% 100),          # SE is YYYYWW
+    week    = as.integer(SE %% 100)
+  ) |>
+  arrange(geocode, SE)
+
+rm(dengue_raw)
+names(dengue_clean)
+```
+
+## 2. Drop the provisional weeks
+
+The last weeks are still being updated with late notifications, so their case
+counts are too low.
+
+```{r provisional-weeks}
+last_se <- sort(unique(dengue_clean$SE), decreasing = TRUE)[N_PROVISIONAL_WEEKS + 1]
+
+dengue_clean <- dengue_clean |> filter(SE <= last_se)
+
+cat("Last week kept: SE", last_se, "\n")
+```
+
+## 3. Impossible climate values -> NA
+
+Rules (see the sanity checks in `eda.Rmd`):
+
+- temperature outside [-5, 45] °C -> NA;
+- relative humidity outside [0, 100] % -> NA;
+- if the record is internally inconsistent (min > mean or mean > max), the
+  whole climate record of that row is set to NA.
+
+These NAs are then imputed like the original ones.
+
+```{r impossible-values}
+n_na_before <- sum(is.na(dengue_clean[climate_vars]))
+
+dengue_clean <- dengue_clean |>
+  mutate(
+    across(all_of(temp_vars),
+           ~ if_else(between(.x, TEMP_RANGE[1], TEMP_RANGE[2]), .x, NA_real_)),
+    across(all_of(humid_vars),
+           ~ if_else(between(.x, HUMID_RANGE[1], HUMID_RANGE[2]), .x, NA_real_))
+  )
+
+bad_record <- with(
+  dengue_clean,
+  (tempmin > tempmed | tempmed > tempmax | umidmin > umidmed | umidmed > umidmax) %in% TRUE
+)
+dengue_clean[bad_record, climate_vars] <- NA
+
+cat("Inconsistent records set to NA:", sum(bad_record), "\n")
+cat("New climate NAs created:", sum(is.na(dengue_clean[climate_vars])) - n_na_before, "\n")
+```
+
+## 4. Flag imputed rows
+
+`climate_imputed = TRUE` for every row with at least one missing climate value.
+It is used later to compare prediction errors on imputed vs observed rows.
+
+```{r flag}
+dengue_clean <- dengue_clean |>
+  mutate(climate_imputed = if_any(all_of(climate_vars), is.na))
+
+dengue_clean |>
+  summarise(share_imputed = mean(climate_imputed))
+```
+
+## 5. Imputation (past information only)
+
+Each step only fills what is still missing. Nothing uses information from the
+future, so the same dataset is valid both for the cross-section and for the
+forecast.
+
+The grouped operations run on ~5,500 municipalities and ~295,000
+municipality x week-of-year groups: `data.table` does them in seconds, where
+`dplyr` takes several minutes.
+
+```{r to-data-table}
+dt <- as.data.table(dengue_clean)
+setorder(dt, geocode, SE)
+```
+
+### Step 2 is computed first: climatology of the earlier years
+
+For each municipality and week of the year, the mean of the **observed**
+values in the same week of the **previous** years. It is computed before step 1
+so that the values carried forward do not enter the climatology.
+
+Inside a `geocode x week` group the rows are ordered by year, so
+`shift(cumsum())` gives the sum over the earlier years only.
+
+```{r climatology}
+past_mean <- function(x) {
+  past_sum <- shift(cumsum(fcoalesce(x, 0)), fill = 0)
+  past_n   <- shift(cumsum(!is.na(x)),       fill = 0)
+  fifelse(past_n > 0, past_sum / past_n, NA_real_)
+}
+
+clim_vars <- paste0(climate_vars, "_clim")
+dt[, (clim_vars) := lapply(.SD, past_mean), by = .(geocode, week), .SDcols = climate_vars]
+```
+
+### Step 1: short gaps, last observation carried forward
+
+Within each municipality, gaps of at most `MAX_GAP_WEEKS` weeks take the last
+observed value.
+
+```{r locf}
+dt[, (climate_vars) := lapply(.SD, na.locf, maxgap = MAX_GAP_WEEKS, na.rm = FALSE),
+   by = geocode, .SDcols = climate_vars]
+```
+
+### Step 2: climatology
+
+```{r fill-climatology}
+for (v in climate_vars) {
+  set(dt, j = v, value = fcoalesce(dt[[v]], dt[[paste0(v, "_clim")]]))
+}
+dt[, (clim_vars) := NULL]
+```
+
+### Backups: state mean, then national mean, in the same week
+
+Mainly for 2010 (no earlier year available) and for municipalities whose whole
+week-of-year history is missing. Mean over the other municipalities in the same
+week: contemporaneous, not future, information.
+
+```{r fill-backups}
+same_week_mean <- function(x) {
+  m <- mean(x, na.rm = TRUE)
+  fcoalesce(x, if (is.nan(m)) NA_real_ else m)
+}
+
+dt[, (climate_vars) := lapply(.SD, same_week_mean), by = .(uf_code, SE), .SDcols = climate_vars]
+dt[, (climate_vars) := lapply(.SD, same_week_mean), by = SE,             .SDcols = climate_vars]
+
+dengue_clean <- as_tibble(dt)
+rm(dt)
+```
+
+## 6. Checks
+
+```{r checks}
+# No missing values left in any column
+na_left <- dengue_clean |> summarise(across(everything(), ~ sum(is.na(.x))))
+na_left
+stopifnot(all(na_left == 0))
+
+# Climate values inside the plausible ranges
+dengue_clean |>
+  summarise(across(all_of(climate_vars), list(min = min, max = max))) |>
+  pivot_longer(everything())
+
+# One row per municipality-week
+stopifnot(anyDuplicated(dengue_clean[c("geocode", "SE")]) == 0)
+
+# Size of the final dataset
+cat("Rows:", nrow(dengue_clean),
+    "| municipalities:", n_distinct(dengue_clean$geocode),
+    "| weeks:", n_distinct(dengue_clean$SE),
+    "| imputed climate rows:", sprintf("%.2f%%", 100 * mean(dengue_clean$climate_imputed)), "\n")
+```
+
+Imputation can break the min <= mean <= max order (each variable is filled on
+its own). This is only reported, not corrected.
+
+```{r consistency-after}
+dengue_clean |>
+  summarise(
+    temp_inconsistent  = sum(tempmin > tempmed | tempmed > tempmax),
+    humid_inconsistent = sum(umidmin > umidmed | umidmed > umidmax)
+  )
+```
+
+## Save
+
+```{r save}
+saveRDS(dengue_clean, here("data", "processed", "dengue_clean.rds"))
+```

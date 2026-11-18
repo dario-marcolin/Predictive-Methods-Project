@@ -1,21 +1,424 @@
 ---
-title: "eda"
-author: "dario"
-date: "2026-11-02"
-output: html_document
+title: "Exploratory data analysis and data diagnostics"
+author: "Predictive Methods group"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
 ---
 
-# Data Import
-```{r setup, warning = FALSE, message = FALSE}
+Diagnostics on the **raw** combined file (`infodengue_dengue.rds`). This
+notebook does not modify the data: every decision taken here is applied in
+`analysis/02_cleaning.Rmd`, which produces `dengue_clean`.
+
+Sections:
+
+1. Overview and time coverage
+2. Column diagnostics (why columns are dropped)
+3. Missing values (climate)
+4. Why not simply drop the rows with missing climate
+5. Sanity checks and extreme values
+6. Structural checks (duplicates, missing weeks, week 53, missing municipality)
+7. Check of the cleaned dataset
+
+```{r setup, message = FALSE, warning = FALSE}
 library(tidyverse)
 library(here)
+library(naniar)
+
+knitr::opts_chunk$set(fig.width = 9, fig.height = 5)
+
+fig_dir <- here("output", "figures")
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+climate_vars <- c("tempmin", "tempmed", "tempmax", "umidmin", "umidmed", "umidmax")
+temp_vars    <- c("tempmin", "tempmed", "tempmax")
+humid_vars   <- c("umidmin", "umidmed", "umidmax")
+
+TEMP_RANGE  <- c(-5, 45)   # Brazil: record high ~45 °C, lows just below 0 in the South
+HUMID_RANGE <- c(0, 100)   # relative humidity, percent
 ```
 
-> We should read the cleaned dataset to perform a proper EDA!
+```{r import}
+dengue <- readRDS(here("data", "processed", "infodengue_dengue.rds")) |>
+  mutate(
+    year    = SE %/% 100,                 # SE is YYYYWW
+    week    = SE %% 100,
+    uf_code = geocode %/% 100000          # first 2 digits of the IBGE code = state
+  )
 
-```{r}
-dengue <- readRDS(here("data", "processed", "infodengue_dengue.rds"))
 dim(dengue)
 glimpse(dengue)
 ```
 
+# 1. Overview and time coverage
+
+```{r coverage-overall}
+cat("First week:", format(min(dengue$data_iniSE)), "(SE", min(dengue$SE), ")\n")
+cat("Last week: ", format(max(dengue$data_iniSE)), "(SE", max(dengue$SE), ")\n")
+cat("Distinct years:", n_distinct(dengue$year), "\n")
+cat("Distinct weeks:", n_distinct(dengue$SE), "\n")
+cat("Municipalities:", n_distinct(dengue$geocode), "\n")
+```
+
+A year is complete when it has 52 (or 53) weeks; the current year is partial.
+
+```{r coverage-year}
+coverage_year <- dengue |>
+  group_by(year) |>
+  summarise(
+    n_weeks          = n_distinct(week),
+    n_municipalities = n_distinct(geocode),
+    total_cases      = sum(casos, na.rm = TRUE),
+    first_week       = min(data_iniSE),
+    last_week        = max(data_iniSE),
+    .groups = "drop"
+  ) |>
+  mutate(complete = n_weeks >= 52)
+
+print(coverage_year, n = Inf)
+```
+
+```{r coverage-year-plots}
+ggplot(coverage_year, aes(year, n_municipalities)) +
+  geom_col() +
+  labs(title = "Municipalities with data by year", x = NULL, y = "Municipalities")
+
+ggplot(coverage_year, aes(year, total_cases, fill = complete)) +
+  geom_col() +
+  scale_y_continuous(labels = scales::label_comma()) +
+  labs(title = "Notified dengue cases in Brazil by year",
+       x = NULL, y = "Cases", fill = "Complete year")
+```
+
+Do all municipalities have the full series?
+
+```{r coverage-municipality}
+max_weeks <- n_distinct(dengue$SE)
+
+coverage_mun <- dengue |>
+  group_by(geocode, municipio_nome) |>
+  summarise(
+    first_year = min(year),
+    last_year  = max(year),
+    n_weeks    = n_distinct(SE),
+    .groups = "drop"
+  ) |>
+  mutate(missing_weeks = max_weeks - n_weeks)
+
+count(coverage_mun, first_year)
+cat("Municipalities with the full series:",
+    sum(coverage_mun$missing_weeks == 0), "of", nrow(coverage_mun), "\n")
+summary(coverage_mun$missing_weeks)
+coverage_mun |> arrange(desc(missing_weeks)) |> head(10)
+```
+
+# 2. Column diagnostics
+
+Columns that are entirely empty, or constant, carry no information.
+
+```{r empty-constant-columns}
+dengue |>
+  summarise(across(everything(), list(
+    pct_na   = ~ round(100 * mean(is.na(.x)), 2),
+    n_values = ~ n_distinct(.x, na.rm = TRUE)
+  ), .names = "{.col}::{.fn}")) |>
+  pivot_longer(everything(), names_to = c("column", ".value"), names_sep = "::") |>
+  arrange(desc(pct_na), n_values) |>
+  print(n = Inf)
+```
+
+The other dropped columns are technical identifiers (`id`, `Localidade_id`,
+`versao_modelo`, `tweet`, `municipio_geocodigo`) or are computed from the case
+counts by the InfoDengue model (`Rt`, `p_rt1`, `nivel`, `nivel_inc`,
+`transmissao`, `notif_accum_year`, `casos_est*`): using them as predictors of
+`casos` would be **leakage**. They could come back as *lagged* features.
+
+From now on we work on the columns kept by the cleaning.
+
+```{r selected-columns}
+dengue_sel <- dengue |>
+  select(geocode, municipio_nome, uf_code, SE, year, week, data_iniSE,
+         casos, pop, all_of(climate_vars))
+```
+
+# 3. Missing values
+
+## How many, and in which variables
+
+```{r miss-summary}
+sum(is.na(dengue_sel))
+miss_var_summary(dengue_sel)
+```
+
+`casos` and `pop` are complete; the climate variables have 4 to 8% missing.
+
+## Do the variables go missing together?
+
+```{r miss-upset}
+gg_miss_upset(dengue_sel |> select(all_of(climate_vars)), nsets = 6)
+```
+
+The largest pattern is all six variables missing at once: whole weather
+records are missing, not single variables.
+
+## Pattern over time
+
+`vis_miss()` on a random sample sorted by week (top = 2010, bottom = 2026).
+
+```{r vis-miss}
+set.seed(123)
+p_vis_miss <- dengue_sel |>
+  slice_sample(n = 50000) |>
+  arrange(SE) |>
+  select(all_of(climate_vars), casos, pop) |>
+  vis_miss(warn_large_data = FALSE)
+
+p_vis_miss
+ggsave(file.path(fig_dir, "missing_vis_miss.png"), p_vis_miss, width = 9, height = 6)
+```
+
+```{r miss-by-year}
+dengue_sel |>
+  group_by(year) |>
+  summarise(across(all_of(climate_vars), ~ round(100 * mean(is.na(.x)), 1))) |>
+  print(n = Inf)
+
+p_miss_year <- dengue_sel |>
+  select(year, all_of(climate_vars)) |>
+  mutate(year = factor(year)) |>
+  gg_miss_fct(year) +
+  labs(title = "Share of missing climate values by year")
+
+p_miss_year
+ggsave(file.path(fig_dir, "missing_by_year.png"), p_miss_year, width = 9, height = 5)
+```
+
+Missingness is 4-12% per year until 2023, peaks in 2017, and is almost zero
+from 2024. Is 2017 missing in specific weeks for (almost) everyone?
+
+```{r miss-2017}
+dengue_sel |>
+  filter(year == 2017) |>
+  group_by(SE) |>
+  summarise(pct_na = round(100 * mean(is.na(tempmed)), 1)) |>
+  print(n = 53)
+```
+
+## Pattern across space
+
+```{r miss-by-state}
+p_miss_state <- dengue_sel |>
+  select(uf_code, all_of(climate_vars)) |>
+  mutate(uf_code = factor(uf_code)) |>
+  gg_miss_fct(uf_code) +
+  labs(title = "Share of missing climate values by state (IBGE code)")
+
+p_miss_state
+ggsave(file.path(fig_dir, "missing_by_state.png"), p_miss_state, width = 9, height = 5)
+```
+
+Scattered gaps or entire series missing? Share of weeks with `tempmed` missing,
+per municipality:
+
+```{r miss-by-municipality}
+miss_mun <- dengue_sel |>
+  group_by(geocode, uf_code) |>
+  summarise(pct_na = 100 * mean(is.na(tempmed)), .groups = "drop")
+
+count(miss_mun, bin = cut(pct_na, c(-Inf, 0, 10, 50, 99.9, 100)))
+
+# Where are the municipalities with more than half of the series missing?
+miss_mun |>
+  filter(pct_na > 50) |>
+  count(uf_code, sort = TRUE)
+```
+
+No municipality is entirely missing, but the ~200 worst ones are almost all in
+Piaui (UF 22): a state-level mean alone cannot fill them. Hence the
+imputation strategy of `02_cleaning.Rmd` (short gaps, then each municipality's
+own past climatology, then state and national means).
+
+# 4. Why not simply drop the rows with missing climate
+
+```{r drop-na-alternative}
+dengue_dropped <- dengue_sel |> drop_na(all_of(climate_vars))
+
+cat("Rows dropped:", nrow(dengue_sel) - nrow(dengue_dropped),
+    sprintf("(%.1f%%)\n", 100 * (1 - nrow(dengue_dropped) / nrow(dengue_sel))))
+
+# Which states lose the most rows
+dengue_sel |>
+  anti_join(dengue_dropped, by = c("geocode", "SE")) |>
+  count(uf_code, sort = TRUE) |>
+  head(5)
+
+rm(dengue_dropped)
+```
+
+About 8% of the rows would be lost, concentrated in some states and years. This
+is not "few" observations (course guidelines), and dropping weekly rows breaks
+the continuity of the series needed for lags and ARIMA. Rejected.
+
+# 5. Sanity checks and extreme values
+
+```{r summary}
+summary(dengue_sel |> select(casos, pop, all_of(climate_vars)))
+```
+
+## Climate: out-of-range values
+
+```{r climate-out-of-range}
+dengue_sel |>
+  summarise(
+    across(all_of(temp_vars),
+           ~ sum(.x < TEMP_RANGE[1] | .x > TEMP_RANGE[2], na.rm = TRUE), .names = "{.col}_out"),
+    across(all_of(humid_vars),
+           ~ sum(.x < HUMID_RANGE[1] | .x > HUMID_RANGE[2], na.rm = TRUE), .names = "{.col}_out")
+  )
+
+# How far into the tails do the values go?
+dengue_sel |>
+  summarise(across(all_of(climate_vars),
+                   ~ list(quantile(.x, c(0.001, 0.01, 0.99, 0.999), na.rm = TRUE)))) |>
+  unnest(everything()) |>
+  mutate(quantile = c("0.1%", "1%", "99%", "99.9%"), .before = 1)
+```
+
+## Climate: internal consistency (min <= mean <= max)
+
+```{r climate-consistency}
+dengue_sel |>
+  summarise(
+    temp_inconsistent  = sum(tempmin > tempmed | tempmed > tempmax, na.rm = TRUE),
+    humid_inconsistent = sum(umidmin > umidmed | umidmed > umidmax, na.rm = TRUE)
+  )
+
+# The offending rows
+dengue_sel |>
+  filter(tempmax > TEMP_RANGE[2] | umidmax > HUMID_RANGE[2]) |>
+  select(geocode, municipio_nome, SE, all_of(climate_vars)) |>
+  arrange(desc(umidmax)) |>
+  head(20)
+```
+
+Decision (applied in the cleaning): values outside the ranges become NA,
+inconsistent records get the whole climate record set to NA, then they are
+imputed like the other missing values.
+
+## Cases: largest incidence per 100,000
+
+Real epidemics or recording errors?
+
+```{r incidence-extremes}
+dengue_sel |>
+  mutate(incidence = 1e5 * casos / pop) |>
+  arrange(desc(incidence)) |>
+  select(geocode, municipio_nome, SE, casos, pop, incidence) |>
+  head(20)
+
+dengue_sel |>
+  mutate(incidence = 1e5 * casos / pop) |>
+  summarise(
+    p99   = quantile(incidence, 0.99),
+    p999  = quantile(incidence, 0.999),
+    max   = max(incidence),
+    share_zero_cases = mean(casos == 0)
+  )
+```
+
+## Population: jumps within a municipality
+
+A change above 20% in one year is suspicious (likely the 2022 census revision).
+
+```{r pop-jumps}
+pop_jumps <- dengue_sel |>
+  group_by(geocode, municipio_nome, year) |>
+  summarise(pop = median(pop), .groups = "drop_last") |>
+  mutate(pct_change = 100 * (pop / lag(pop) - 1)) |>
+  ungroup() |>
+  filter(abs(pct_change) > 20)
+
+nrow(pop_jumps)
+count(pop_jumps, year, sort = TRUE)
+pop_jumps |> arrange(desc(abs(pct_change))) |> head(20)
+```
+
+# 6. Structural checks
+
+## Duplicates
+
+```{r duplicates}
+dengue_sel |> count(geocode, SE) |> filter(n > 1) |> nrow()   # should be 0
+```
+
+## Implicit missing weeks
+
+Weeks absent from the data (no row at all) are not visible as NA. Count the
+weeks per municipality against the full calendar.
+
+```{r implicit-missing-weeks}
+all_weeks <- sort(unique(dengue_sel$SE))
+
+implicit <- dengue_sel |>
+  group_by(geocode) |>
+  summarise(
+    first_SE = min(SE),
+    n_weeks  = n(),
+    expected = sum(all_weeks >= first_SE),
+    .groups  = "drop"
+  ) |>
+  mutate(missing = expected - n_weeks)
+
+summary(implicit$missing)
+implicit |> filter(missing > 0) |> arrange(desc(missing)) |> head(10)
+```
+
+## Epidemiological week 53
+
+Some years have 53 epidemiological weeks; `ts(frequency = 52)` needs a decision
+(merge into week 52 or drop).
+
+```{r week-53}
+dengue_sel |>
+  filter(week == 53) |>
+  distinct(year)
+```
+
+## Missing municipality
+
+5,571 municipalities were downloaded, but fewer appear in the data.
+
+```{r missing-municipality}
+municipalities <- read_csv(here("data", "raw", "municipios_ibge.csv"), show_col_types = FALSE)
+
+municipalities |>
+  anti_join(distinct(dengue_sel, geocode), by = "geocode")
+```
+
+# 7. Check of the cleaned dataset
+
+Run `analysis/02_cleaning.Rmd` first.
+
+```{r cleaned-check}
+clean_file <- here("data", "processed", "dengue_clean.rds")
+
+if (file.exists(clean_file)) {
+  dengue_clean <- readRDS(clean_file)
+
+  # Any NA left?
+  print(dengue_clean |> summarise(across(everything(), ~ sum(is.na(.x)))))
+
+  # Share of imputed climate rows, by state and by year
+  print(dengue_clean |>
+          group_by(uf_code) |>
+          summarise(pct_imputed = round(100 * mean(climate_imputed), 1)) |>
+          arrange(desc(pct_imputed)) |>
+          head(10))
+
+  print(dengue_clean |>
+          group_by(year) |>
+          summarise(pct_imputed = round(100 * mean(climate_imputed), 1)),
+        n = Inf)
+}
+```
