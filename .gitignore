@@ -16,3 +16,6 @@ data/processed/
 .DS_Store
 # R temporary workspace files
 .RDataTmp*
+
+# Claude Code context file (local only)
+CLAUDE.md
