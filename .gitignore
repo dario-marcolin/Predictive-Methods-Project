@@ -19,3 +19,6 @@ data/processed/
 
 # Claude Code context file (local only)
 CLAUDE.md
+
+# Knitted html files
+analysis/*.html
