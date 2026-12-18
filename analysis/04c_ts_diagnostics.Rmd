@@ -1,0 +1,270 @@
+---
+title: "04c - Time series: diagnostics"
+author: "Predictive Methods group"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+---
+
+Phase 2 of the time series roadmap. This first part contains the diagnostics
+needed to **specify the baseline**: a linear regression estimated by OLS, with
+week-of-year dummies and lags of the target,
+
+$$
+y_t = \sum_{w=1}^{52} \delta_w \, \mathbb{1}\{week_t = w\}
+      + \phi_1 y_{t-1} + \dots + \phi_p y_{t-p} + \varepsilon_t,
+\qquad y_t = \log(1 + casos_t).
+$$
+
+Three decisions are needed before estimating it:
+
+1. **Seasonality**: do the week dummies remove the yearly cycle? (section 2)
+2. **Stationarity**: is the deseasonalised series stationary, or must it be
+   differenced? (section 3)
+3. **Number of lags p**: PACF and information criteria. (section 4)
+
+Why stationarity matters: the regression learns relations from the past and uses
+them for the future. If the mean, the variance or the correlation between nearby
+weeks change over time, what it learned no longer holds. With lags of $y$ among
+the regressors, the consistency of OLS requires a stationary series.
+
+The residual check (Ljung-Box) comes after estimation, in `04d_ts_models.Rmd`.
+The tests for the complex model (nonlinearity, climate lags, long memory) will be
+added later in a second part of this notebook.
+
+All diagnostics use the **in-sample** period only.
+
+```{r setup, message = FALSE, warning = FALSE}
+library(tidyverse)
+library(here)
+library(urca)   # ur.df(): Augmented Dickey-Fuller test
+
+ts_series <- readRDS(here("data", "processed", "ts_series.rds"))
+stopifnot(!any(ts_series$week == 53), "sample" %in% names(ts_series))
+
+series_main       <- "Brazil"
+series_robustness <- c("Sao Paulo", "Belo Horizonte", "Fortaleza")
+series_kept       <- c(series_main, series_robustness)
+
+ins <- ts_series |>
+  filter(series %in% series_kept, sample == "in-sample") |>
+  mutate(series = fct_drop(series)) |>
+  arrange(series, SE)
+
+ins |> count(series)
+```
+
+## 1. Tools
+
+The **ACF** (autocorrelation function) gives the correlation between the series
+and itself $k$ weeks earlier, for $k = 1, 2, \dots$. The **PACF** (partial
+autocorrelation function) gives the same correlation **net of the intermediate
+weeks**. The dashed bands are $\pm 1.96 / \sqrt{T}$: bars inside them are not
+significantly different from zero at 5%.
+
+```{r acf-helper}
+plot_acf <- function(df, var, type = c("acf", "pacf"), lag_max = 110, title = NULL) {
+  type <- match.arg(type)
+  df |>
+    group_by(series) |>
+    group_modify(function(d, key) {
+      x <- na.omit(d[[var]])
+      r <- if (type == "acf") acf(x, lag.max = lag_max, plot = FALSE)$acf[-1]
+           else               pacf(x, lag.max = lag_max, plot = FALSE)$acf
+      tibble(lag = seq_along(r), value = as.numeric(r), band = 1.96 / sqrt(length(x)))
+    }) |>
+    ggplot(aes(lag, value)) +
+    geom_hline(yintercept = 0) +
+    geom_hline(aes(yintercept = band),  linetype = "dashed", colour = "blue") +
+    geom_hline(aes(yintercept = -band), linetype = "dashed", colour = "blue") +
+    geom_segment(aes(xend = lag, yend = 0)) +
+    geom_vline(xintercept = 52, colour = "red", alpha = 0.3) +
+    facet_wrap(~ series) +
+    labs(x = "Lag (weeks)", y = toupper(type), title = title)
+}
+```
+
+## 2. Seasonality
+
+### The original series
+
+The ACF of $y_t$ is expected to decay slowly and to show a peak at lag 52 (red
+line): the season repeats every year.
+
+```{r acf-y, fig.width = 10, fig.height = 6}
+plot_acf(ins, "y", "acf", title = "ACF of y = log(1 + cases)")
+```
+
+### Removing the seasonality
+
+**Deterministic seasonality (main option).** Regress $y_t$ on the 52 week
+dummies; the residuals are the **deseasonalised series** `y_ds`: how far this
+week is above or below its typical week. The fitted values are the average
+seasonal profile.
+
+**Seasonal difference (comparison only).** $(1 - L^{52}) y_t = y_t - y_{t-52}$:
+each week compared with the same week of the previous year.
+
+```{r deseasonalise}
+ins <- ins |>
+  group_by(series) |>
+  mutate(
+    y_ds = resid(lm(y ~ factor(week))),
+    y_sd = y - lag(y, 52)
+  ) |>
+  ungroup()
+
+# Share of the variance of y explained by the week dummies alone
+ins |>
+  group_by(series) |>
+  summarise(r2_week_dummies = summary(lm(y ~ factor(week)))$r.squared, .groups = "drop")
+```
+
+```{r plot-deseasonalised, fig.width = 10, fig.height = 6}
+ins |>
+  pivot_longer(c(y_ds, y_sd), names_to = "version") |>
+  mutate(version = recode(version,
+                          y_ds = "Deseasonalised (week dummies)",
+                          y_sd = "Seasonal difference (1 - L^52)")) |>
+  ggplot(aes(date, value, colour = version)) +
+  geom_hline(yintercept = 0) +
+  geom_line(linewidth = 0.3, na.rm = TRUE) +
+  facet_wrap(~ series, scales = "free_y") +
+  labs(x = NULL, y = NULL, colour = NULL) +
+  theme(legend.position = "bottom")
+```
+
+### Has the seasonality gone?
+
+If the dummies do their job, the peak at lag 52 in the ACF of `y_ds` disappears
+or shrinks strongly. The slow decay over the first lags can remain: it is the
+persistence that the lags $y_{t-1}, \dots$ of the baseline will capture.
+
+```{r acf-ds, fig.width = 10, fig.height = 6}
+plot_acf(ins, "y_ds", "acf", title = "ACF of the deseasonalised series (week dummies)")
+```
+
+```{r acf-sd, fig.width = 10, fig.height = 6}
+plot_acf(ins, "y_sd", "acf", title = "ACF of the seasonal difference (1 - L^52)")
+```
+
+**Decision (to fill in):** seasonality treatment.
+
+## 3. Stationarity: Augmented Dickey-Fuller test
+
+**Question.** Does the deseasonalised series go back to a stable mean, or does it
+wander without coming back (a **unit root**, like a random walk)?
+
+The test regresses $\Delta y_t$ on $y_{t-1}$ (plus lagged differences to clean
+the autocorrelation):
+
+$$
+\Delta y_t = \alpha + \beta t + \gamma \, y_{t-1} + \sum_{j=1}^{k} c_j \Delta y_{t-j} + u_t
+$$
+
+- **H0: $\gamma = 0$**, unit root, the series is **not** stationary.
+- **H1: $\gamma < 0$**, the series returns to its mean (or to its trend).
+- The statistic $\tau$ is compared with Dickey-Fuller critical values (not the
+  usual t table). **Reject H0 if $\tau$ is below (more negative than) the 5%
+  critical value.**
+- Two versions: **drift** (constant only, $\beta = 0$) and **trend** (constant
+  and linear trend), because the level of the series rises from 2022: the trend
+  version tells "stationary around a trend" apart from "not stationary".
+- The number $k$ of lagged differences is chosen by AIC (up to 12).
+
+If H0 is not rejected, the baseline uses the differences $\Delta y_t = y_t - y_{t-1}$.
+
+```{r adf}
+adf_table <- function(x, type) {
+  t <- ur.df(na.omit(x), type = type, lags = 12, selectlags = "AIC")
+  tibble(
+    version   = type,
+    tau       = t@teststat[1],
+    crit_5pct = t@cval[1, "5pct"],
+    reject_H0 = t@teststat[1] < t@cval[1, "5pct"]
+  )
+}
+
+adf_results <- ins |>
+  group_by(series) |>
+  reframe(bind_rows(adf_table(y_ds, "drift"), adf_table(y_ds, "trend")))
+
+adf_results |>
+  knitr::kable(digits = 2, caption = "ADF test on the deseasonalised series")
+```
+
+`reject_H0 = TRUE` means stationary (around a constant or around a trend): the
+baseline can use $y_t$ in levels. If it is FALSE for a series, the same test is
+run on the first difference below, which should then be stationary.
+
+```{r adf-diff}
+ins |>
+  group_by(series) |>
+  reframe(adf_table(y_ds - lag(y_ds), "drift")) |>
+  knitr::kable(digits = 2, caption = "ADF test on the first difference of the deseasonalised series")
+```
+
+**Decision (to fill in):** levels or differences.
+
+## 4. Number of lags p
+
+### PACF
+
+For an AR(p), the PACF is significant up to lag $p$ and then drops inside the
+bands. The PACF is computed on the deseasonalised series; if section 3 points to
+differences, read the second plot instead.
+
+```{r pacf-ds, fig.width = 10, fig.height = 6}
+plot_acf(ins, "y_ds", "pacf", lag_max = 30, title = "PACF of the deseasonalised series")
+```
+
+```{r pacf-diff, fig.width = 10, fig.height = 6}
+ins |>
+  group_by(series) |>
+  mutate(dy_ds = y_ds - lag(y_ds)) |>
+  ungroup() |>
+  plot_acf("dy_ds", "pacf", lag_max = 30, title = "PACF of the differenced deseasonalised series")
+```
+
+### Information criteria
+
+The baseline is estimated with $p = 1, \dots, 8$ lags, **on the same weeks** (the
+first 8 weeks are dropped for every $p$, otherwise the criteria are not
+comparable). AIC and BIC measure the fit penalised by the number of parameters:
+the lowest value wins. BIC penalises more and tends to choose fewer lags.
+
+```{r ic}
+P_MAX <- 8
+
+ic_table <- ins |>
+  group_by(series) |>
+  group_modify(function(d, key) {
+    for (j in 1:P_MAX) d[[paste0("lag", j)]] <- dplyr::lag(d$y, j)
+    d <- d[-(1:P_MAX), ]
+    map_dfr(1:P_MAX, function(p) {
+      f <- reformulate(c("factor(week)", paste0("lag", 1:p)), response = "y")
+      m <- lm(f, data = d)
+      tibble(p = p, AIC = AIC(m), BIC = BIC(m))
+    })
+  }) |>
+  ungroup()
+
+ic_table |>
+  group_by(series) |>
+  summarise(p_AIC = p[which.min(AIC)], p_BIC = p[which.min(BIC)], .groups = "drop") |>
+  knitr::kable(caption = "Number of lags chosen by AIC and BIC (model in levels)")
+```
+
+```{r plot-ic, fig.width = 10, fig.height = 4.5}
+ic_table |>
+  pivot_longer(c(AIC, BIC), names_to = "criterion") |>
+  ggplot(aes(p, value, colour = criterion)) +
+  geom_line() + geom_point() +
+  facet_wrap(~ series, scales = "free_y") +
+  scale_x_continuous(breaks = 1:P_MAX) +
+  labs(x = "Number of lags p", y = NULL, colour = NULL)
+```
+
+**Decision (to fill in):** number of lags p (same p for every series, or chosen
+per series).
