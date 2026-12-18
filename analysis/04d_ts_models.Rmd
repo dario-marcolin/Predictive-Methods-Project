@@ -1,0 +1,337 @@
+---
+title: "04d - Time series: models and evaluation"
+author: "Predictive Methods group"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+---
+
+Phases 4 and 5 of the time series roadmap: competing predictors, evaluated with the shared functions of `R/ts_eval_functions.R`.
+
+This notebook only analyses: no script is generated from it.
+
+```{r setup, message = FALSE, warning = FALSE}
+library(tidyverse)
+library(here)
+source(here("R", "ts_eval_functions.R"))
+
+ts_series <- readRDS(here("data", "processed", "ts_series.rds"))
+stopifnot(!any(ts_series$week == 53), "sample" %in% names(ts_series))
+
+series_main       <- "Brazil"
+series_robustness <- c("Sao Paulo", "Belo Horizonte", "Fortaleza")
+series_kept       <- c(series_main, series_robustness)
+
+# In-sample data of the kept series: used for estimation and cross-validation
+ins <- ts_series |>
+  filter(series %in% series_kept, sample == "in-sample") |>
+  arrange(series, SE)
+
+# Cross-validation settings, the same for every model
+CV_FIRST_SE <- 202001     # first forecast origin
+CV_STEP     <- 4          # weeks between two origins
+HORIZONS    <- c(1, 2, 4) # forecast horizons, in weeks
+```
+
+## 1. Check of the evaluation functions
+
+Before using the functions on the models, we check them on the two reference forecasts, whose behaviour is known in advance:
+
+-   **naive**: the week to forecast will be like the last observed week;
+-   **seasonal naive**: it will be like the same week one year earlier.
+
+### 1.1 Run the cross-validation
+
+For every series, every origin (from SE `r CV_FIRST_SE`, every `r CV_STEP` weeks) and every horizon, the reference forecast is computed using only the weeks up to the origin.
+
+```{r check-run}
+cv_naive  <- cv_by_series(ins, fc_naive,  first_se = CV_FIRST_SE, step = CV_STEP,
+                          horizons = HORIZONS, model = "naive")
+cv_snaive <- cv_by_series(ins, fc_snaive, first_se = CV_FIRST_SE, step = CV_STEP,
+                          horizons = HORIZONS, model = "seasonal naive")
+
+cv_references <- bind_rows(cv_naive, cv_snaive)
+```
+
+### 1.2 Same number of forecasts everywhere
+
+Expected: the same number of rows for every model, series and horizon (one per origin).
+
+```{r check-count}
+cv_references |>
+  count(model, series, h) |>
+  pivot_wider(names_from = h, values_from = n, names_prefix = "h = ") |>
+  knitr::kable(caption = "Number of forecasts by model, series and horizon")
+```
+
+### 1.3 The out-of-sample period is never used
+
+Expected: origins start in 2020 and no forecast target goes beyond the last in-sample week (SE 202526).
+
+```{r check-range}
+tibble(
+  first_origin    = min(cv_references$origin_SE),
+  last_origin     = max(cv_references$origin_SE),
+  last_target     = max(cv_references$target_SE),
+  last_in_sample  = max(ins$SE)
+) |>
+  knitr::kable(caption = "Range of origins and targets")
+
+stopifnot(max(cv_references$target_SE) <= max(ins$SE))
+```
+
+### 1.4 A few forecasts checked by hand
+
+Expected: the target is h weeks after the origin; `lower < pred < upper`; for the naive forecast, `pred` equals `y` at the origin week.
+
+```{r check-rows}
+cv_naive |>
+  filter(series == "Brazil", origin_SE == min(origin_SE)) |>
+  select(model, series, origin_SE, h, target_SE, y_true, pred, lower, upper) |>
+  knitr::kable(digits = 3, caption = "Naive forecasts from the first origin, Brazil")
+
+ins |>
+  filter(series == "Brazil", SE == min(cv_naive$origin_SE)) |>
+  select(series, SE, y) |>
+  knitr::kable(digits = 3, caption = "y at the first origin week")
+
+stopifnot(all(cv_references$lower < cv_references$pred),
+          all(cv_references$pred  < cv_references$upper))
+```
+
+### 1.5 Metrics
+
+What we expect from the references:
+
+-   the naive forecast beats the seasonal naive at h = 1 (last week says more than last year), with a smaller gap at h = 4;
+-   the MASE of the seasonal naive is around 1 (not exactly: its scale uses the whole in-sample period, the errors only the weeks from 2020);
+-   errors are much larger in the high-incidence weeks;
+-   interval coverage close to, or below, 95%.
+
+```{r check-metrics}
+metrics_references <- eval_metrics(cv_references, ins)
+```
+
+The full table has one row per model, series, horizon and group of weeks (48 rows). To read it, we look at **one metric at a time**: rows are the models, columns the horizons.
+
+**MASE, all weeks** (below 1 = better than "same week last year"):
+
+```{r check-mase-all}
+metrics_references |>
+  filter(weeks == "all") |>
+  select(series, model, h, mase) |>
+  pivot_wider(names_from = h, values_from = mase, names_prefix = "h = ") |>
+  knitr::kable(digits = 2, caption = "MASE, all weeks")
+```
+
+**MASE, high-incidence weeks only** (`n` = number of forecasts in these weeks: when it is small, these numbers are fragile):
+
+```{r check-mase-high}
+metrics_references |>
+  filter(weeks == "high incidence") |>
+  select(series, model, h, n, mase) |>
+  pivot_wider(names_from = h, values_from = c(n, mase)) |>
+  knitr::kable(digits = 2, caption = "MASE, high-incidence weeks")
+```
+
+**Coverage of the 95% intervals, all weeks** (target 0.95):
+
+```{r check-coverage}
+metrics_references |>
+  filter(weeks == "all") |>
+  select(series, model, h, coverage) |>
+  pivot_wider(names_from = h, values_from = coverage, names_prefix = "h = ") |>
+  knitr::kable(digits = 2, caption = "Coverage of the 95% intervals, all weeks")
+```
+
+The full table, with RMSE, MAE and interval width in cases, stays in `metrics_references` (open it from the Environment pane).
+
+**Check result (to fill in):** do the functions behave as expected?
+
+## 2. Baseline: linear regression estimated by OLS
+
+### 2.1 The model
+
+The baseline is a linear regression with week-of-year dummies and the last $p$ known values of $y$ (decided in `04c_ts_diagnostics.Rmd`). To forecast $h$ weeks ahead we estimate **one regression per horizon** ("direct" forecast): the dependent variable is the value $h$ weeks after $t$, the regressors are what is known at $t$:
+
+$$
+y_{t+h} = \sum_{w=1}^{52} \delta_w \, \mathbb{1}\{week_{t+h} = w\}
+          + \phi_0 \, y_t + \phi_1 \, y_{t-1} + \dots + \phi_{p-1} \, y_{t-p+1}
+          + \varepsilon_{t+h}
+$$
+
+-   the dummies give the typical level of the week being forecast;
+-   the lags say where the epidemic is now compared with that typical level;
+-   for $h = 1$ this is exactly the model of `04c` with $p$ lags.
+
+The 95% prediction interval comes from `predict(..., interval = "prediction")`. It combines the two sources of **predictable** uncertainty of Ch. 1: the future shock $\varepsilon_{t+h}$ and the estimation error of the coefficients.
+
+### 2.2 The forecasting function
+
+`fc_baseline()` follows the rule of `ts_eval_functions.R`: it receives the training data up to the origin, the horizon `h` and the target week, and returns `pred`, `lower` and `upper` on the log scale.
+
+```{r fc-baseline}
+fc_baseline <- function(train, h, target, p) {
+
+  # Step 1: build the regression data from the training weeks.
+  #   y_lag0 = y_t, y_lag1 = y_{t-1}, ... (known at time t)
+  #   y_ahead    = y_{t+h}, the value to explain
+  #   week_ahead = week of the year of t+h, for the dummies
+  d <- train |> select(SE, week, y)
+  lag_names <- paste0("y_lag", 0:(p - 1))
+  for (j in 0:(p - 1)) {
+    d[[lag_names[j + 1]]] <- dplyr::lag(d$y, j)
+  }
+  d$y_ahead    <- dplyr::lead(d$y, h)
+  d$week_ahead <- dplyr::lead(d$week, h)
+
+  # Step 2: estimate by OLS on the weeks where everything is known
+  # (this drops the first p - 1 weeks and the last h weeks of the training data)
+  estimation_data <- na.omit(d)
+  formula_baseline <- reformulate(c("factor(week_ahead)", lag_names),
+                                  response = "y_ahead")
+  model <- lm(formula_baseline, data = estimation_data)
+
+  # Step 3: forecast from the origin (the last training week):
+  # its lags are known, and the week of the year of the target is known
+  new_row <- d[nrow(d), lag_names]
+  new_row$week_ahead <- target$week
+
+  prediction <- predict(model, newdata = new_row,
+                        interval = "prediction", level = 0.95)
+
+  tibble(pred  = prediction[1, "fit"],
+         lower = prediction[1, "lwr"],
+         upper = prediction[1, "upr"])
+}
+
+# The two versions compared in the cross-validation
+fc_baseline_p6 <- function(train, h, target) fc_baseline(train, h, target, p = 6)
+fc_baseline_p2 <- function(train, h, target) fc_baseline(train, h, target, p = 2)
+```
+
+### 2.3 Cross-validation
+
+Same series, origins, horizons and metrics as the references. This chunk estimates about 1,700 regressions, so it takes some seconds.
+
+```{r cv-baseline}
+cv_baseline_p6 <- cv_by_series(ins, fc_baseline_p6, first_se = CV_FIRST_SE,
+                               step = CV_STEP, horizons = HORIZONS,
+                               model = "baseline OLS p = 6")
+cv_baseline_p2 <- cv_by_series(ins, fc_baseline_p2, first_se = CV_FIRST_SE,
+                               step = CV_STEP, horizons = HORIZONS,
+                               model = "baseline OLS p = 2")
+
+cv_all <- bind_rows(cv_references, cv_baseline_p6, cv_baseline_p2)
+metrics_all <- eval_metrics(cv_all, ins)
+```
+
+### 2.4 Results
+
+**MASE, all weeks** (lower is better; below 1 = better than "same week last year"):
+
+```{r baseline-mase-all}
+metrics_all |>
+  filter(weeks == "all") |>
+  select(series, model, h, mase) |>
+  pivot_wider(names_from = h, values_from = mase, names_prefix = "h = ") |>
+  knitr::kable(digits = 2, caption = "MASE, all weeks")
+```
+
+**MASE, high-incidence weeks** (few forecasts, see `n`):
+
+```{r baseline-mase-high}
+metrics_all |>
+  filter(weeks == "high incidence") |>
+  select(series, model, h, n, mase) |>
+  pivot_wider(names_from = h, values_from = c(n, mase)) |>
+  knitr::kable(digits = 2, caption = "MASE, high-incidence weeks")
+```
+
+**Coverage and width of the 95% intervals, all weeks** (coverage should be close to 0.95; at equal coverage, narrower is better):
+
+```{r baseline-intervals}
+metrics_all |>
+  filter(weeks == "all") |>
+  select(series, model, h, coverage, width) |>
+  knitr::kable(digits = 2, format.args = list(big.mark = ","),
+               caption = "95% prediction intervals, all weeks")
+```
+
+**Brazil: forecasts against the true values**, one point per origin:
+
+```{r baseline-plot-brazil, fig.width = 10, fig.height = 7}
+cv_all |>
+  filter(series == "Brazil", model %in% c("naive", "baseline OLS p = 6")) |>
+  ggplot(aes(x = date)) +
+  geom_ribbon(aes(ymin = expm1(lower), ymax = expm1(upper), fill = model),
+              alpha = 0.2) +
+  geom_line(aes(y = casos_true), colour = "black") +
+  geom_point(aes(y = expm1(pred), colour = model), size = 0.8) +
+  facet_wrap(~ h, ncol = 1, labeller = label_both) +
+  scale_y_log10() +
+  labs(x = NULL, y = "Weekly cases (log scale)", colour = NULL, fill = NULL,
+       title = "Brazil: cross-validation forecasts (points) and true cases (line)") +
+  theme(legend.position = "bottom")
+```
+
+### 2.5 Residual check (Ljung-Box)
+
+The baseline is estimated once on the **whole in-sample period** ($h = 1$, $p = 6$). If it has used all the information in the past values, its residuals are not autocorrelated (white noise).
+
+-   **H0**: no autocorrelation in the residuals up to lag 26.
+-   p-value \> 0.05: H0 not rejected, the residuals look like white noise.
+-   p-value \< 0.05: some autocorrelation is left (missing lags, or dynamics that a linear model cannot capture, which the complex model may address).
+
+```{r baseline-residuals}
+P_BASELINE <- 6
+residual_results <- list()
+residual_series  <- list()
+
+for (s in series_kept) {
+
+  # The h = 1 regression of the baseline on the whole in-sample period
+  d <- ins |> filter(series == s) |> arrange(SE) |> select(SE, date, week, y)
+  lag_names <- paste0("y_lag", 0:(P_BASELINE - 1))
+  for (j in 0:(P_BASELINE - 1)) {
+    d[[lag_names[j + 1]]] <- dplyr::lag(d$y, j)
+  }
+  d$y_ahead    <- dplyr::lead(d$y, 1)
+  d$week_ahead <- dplyr::lead(d$week, 1)
+  d <- na.omit(d)
+
+  model <- lm(reformulate(c("factor(week_ahead)", lag_names), response = "y_ahead"),
+              data = d)
+
+  # Ljung-Box test on the residuals (fitdf = number of lag coefficients)
+  lb <- Box.test(resid(model), lag = 26, type = "Ljung-Box", fitdf = P_BASELINE)
+
+  residual_results[[s]] <- tibble(
+    series        = s,
+    r_squared     = summary(model)$r.squared,
+    sum_lag_coefs = sum(coef(model)[lag_names]),  # persistence of the epidemic
+    ljung_box     = lb$statistic,
+    p_value       = lb$p.value
+  )
+  residual_series[[s]] <- tibble(series = s, date = d$date, residual = resid(model))
+}
+
+bind_rows(residual_results) |>
+  knitr::kable(digits = 3, caption = "Baseline (h = 1, p = 6) on the in-sample period")
+```
+
+`sum_lag_coefs` close to 1 means a very persistent epidemic: a deviation from the typical week fades out slowly.
+
+```{r baseline-residual-plot, fig.width = 10, fig.height = 6}
+bind_rows(residual_series) |>
+  mutate(series = factor(series, levels = series_kept)) |>
+  ggplot(aes(date, residual)) +
+  geom_hline(yintercept = 0) +
+  geom_line(linewidth = 0.3) +
+  facet_wrap(~ series, scales = "free_y") +
+  labs(x = NULL, y = "Residual (log scale)",
+       title = "Residuals of the baseline (h = 1, p = 6)")
+```
+
+**Interpretation (to fill in):** does the baseline beat the references? At which horizon? p = 6 or p = 2? How good are the intervals? What is left in the residuals?

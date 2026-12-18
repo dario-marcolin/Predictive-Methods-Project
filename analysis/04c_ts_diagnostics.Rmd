@@ -64,17 +64,41 @@ weeks**. The dashed bands are $\pm 1.96 / \sqrt{T}$: bars inside them are not
 significantly different from zero at 5%.
 
 ```{r acf-helper}
-plot_acf <- function(df, var, type = c("acf", "pacf"), lag_max = 110, title = NULL) {
-  type <- match.arg(type)
-  df |>
-    group_by(series) |>
-    group_modify(function(d, key) {
-      x <- na.omit(d[[var]])
-      r <- if (type == "acf") acf(x, lag.max = lag_max, plot = FALSE)$acf[-1]
-           else               pacf(x, lag.max = lag_max, plot = FALSE)$acf
-      tibble(lag = seq_along(r), value = as.numeric(r), band = 1.96 / sqrt(length(x)))
-    }) |>
-    ggplot(aes(lag, value)) +
+# plot_acf() draws the ACF or the PACF of one column, one panel per series.
+#   df      : the data (several series in long format)
+#   var     : the name of the column to analyse, e.g. "y" or "y_ds"
+#   type    : "acf" or "pacf"
+#   lag_max : the largest lag shown
+plot_acf <- function(df, var, type = "acf", lag_max = 110, title = NULL) {
+
+  # Step 1: compute the ACF or PACF of each series, one series at a time
+  results <- list()
+  series_names <- unique(as.character(df$series))
+
+  for (s in series_names) {
+    x <- df |> filter(series == s) |> pull(var)
+    x <- na.omit(x)
+
+    if (type == "acf") {
+      values <- acf(x, lag.max = lag_max, plot = FALSE)$acf
+      values <- values[-1]          # drop lag 0, always equal to 1
+    } else {
+      values <- pacf(x, lag.max = lag_max, plot = FALSE)$acf
+    }
+
+    results[[s]] <- tibble(
+      series = s,
+      lag    = 1:length(values),
+      value  = as.numeric(values),
+      band   = 1.96 / sqrt(length(x))   # 5% significance band
+    )
+  }
+
+  acf_table <- bind_rows(results) |>
+    mutate(series = factor(series, levels = series_names))
+
+  # Step 2: bars, significance bands (blue) and lag 52 (red)
+  ggplot(acf_table, aes(x = lag, y = value)) +
     geom_hline(yintercept = 0) +
     geom_hline(aes(yintercept = band),  linetype = "dashed", colour = "blue") +
     geom_hline(aes(yintercept = -band), linetype = "dashed", colour = "blue") +
@@ -107,18 +131,25 @@ seasonal profile.
 each week compared with the same week of the previous year.
 
 ```{r deseasonalise}
+# For each series:
+#   y_ds = residual of the regression of y on the week dummies
+#          (y minus the average of its week of the year)
+#   y_sd = seasonal difference, y minus the same week one year earlier
+#   dy_ds = first difference of y_ds (used only if the ADF test says so)
 ins <- ins |>
   group_by(series) |>
   mutate(
-    y_ds = resid(lm(y ~ factor(week))),
-    y_sd = y - lag(y, 52)
+    y_ds  = resid(lm(y ~ factor(week))),
+    y_sd  = y - lag(y, 52),
+    dy_ds = y_ds - lag(y_ds)
   ) |>
   ungroup()
 
-# Share of the variance of y explained by the week dummies alone
+# Share of the variance of y explained by the week dummies alone (R squared)
 ins |>
   group_by(series) |>
-  summarise(r2_week_dummies = summary(lm(y ~ factor(week)))$r.squared, .groups = "drop")
+  summarise(r2_week_dummies = summary(lm(y ~ factor(week)))$r.squared,
+            .groups = "drop")
 ```
 
 ```{r plot-deseasonalised, fig.width = 10, fig.height = 6}
@@ -149,7 +180,21 @@ plot_acf(ins, "y_ds", "acf", title = "ACF of the deseasonalised series (week dum
 plot_acf(ins, "y_sd", "acf", title = "ACF of the seasonal difference (1 - L^52)")
 ```
 
-**Decision (to fill in):** seasonality treatment.
+**Decision: deterministic seasonality (week-of-year dummies).** The ACF of $y_t$
+shows the yearly cycle (peak at lag 52, negative correlation around lag 26) in
+every series. After the dummies the wave disappears: no peak at lag 52 in any
+series. The seasonal difference $(1 - L^{52})$ also removes it, but creates a
+negative correlation around lag 52 (about -0.3 for Brazil), the usual sign of
+seasonal over-differencing when the season is deterministic; it also makes a
+normal year after a record year look like a collapse (2025 after 2024). The
+dummies also absorb the recurring end-of-December reporting drop (see
+`04b_ts_target.Rmd`). What the dummies leave is the persistence (slow decay of
+the ACF over the first lags), captured by the lags of $y_t$ in the baseline.
+This is the approach suggested by the professor for seasonality: add time
+dummies to the model, or equivalently run an ancillary regression on the
+dummies and use its residual as the new dependent variable. Here the ancillary
+regression (`y_ds`) is used for the diagnostics, and the dummies enter the
+baseline model directly.
 
 ## 3. Stationarity: Augmented Dickey-Fuller test
 
@@ -176,21 +221,31 @@ $$
 If H0 is not rejected, the baseline uses the differences $\Delta y_t = y_t - y_{t-1}$.
 
 ```{r adf}
-adf_table <- function(x, type) {
-  t <- ur.df(na.omit(x), type = type, lags = 12, selectlags = "AIC")
+# run_adf() runs the ADF test on one vector and returns one row of results.
+#   type = "drift": constant only; type = "trend": constant and linear trend.
+#   The number of lagged differences is chosen by AIC, up to 12.
+run_adf <- function(x, type) {
+  test <- ur.df(na.omit(x), type = type, lags = 12, selectlags = "AIC")
+
+  tau       <- test@teststat[1]        # the test statistic
+  crit_5pct <- test@cval[1, "5pct"]    # the 5% critical value
+
   tibble(
     version   = type,
-    tau       = t@teststat[1],
-    crit_5pct = t@cval[1, "5pct"],
-    reject_H0 = t@teststat[1] < t@cval[1, "5pct"]
+    tau       = tau,
+    crit_5pct = crit_5pct,
+    reject_H0 = tau < crit_5pct        # TRUE = stationary
   )
 }
 
-adf_results <- ins |>
-  group_by(series) |>
-  reframe(bind_rows(adf_table(y_ds, "drift"), adf_table(y_ds, "trend")))
+adf_results <- list()
+for (s in series_kept) {
+  x <- ins |> filter(series == s) |> pull(y_ds)
+  adf_results[[s]] <- bind_rows(run_adf(x, "drift"), run_adf(x, "trend")) |>
+    mutate(series = s, .before = 1)
+}
 
-adf_results |>
+bind_rows(adf_results) |>
   knitr::kable(digits = 2, caption = "ADF test on the deseasonalised series")
 ```
 
@@ -199,13 +254,26 @@ baseline can use $y_t$ in levels. If it is FALSE for a series, the same test is
 run on the first difference below, which should then be stationary.
 
 ```{r adf-diff}
-ins |>
-  group_by(series) |>
-  reframe(adf_table(y_ds - lag(y_ds), "drift")) |>
-  knitr::kable(digits = 2, caption = "ADF test on the first difference of the deseasonalised series")
+adf_diff_results <- list()
+for (s in series_kept) {
+  x <- ins |> filter(series == s) |> pull(dy_ds)
+  adf_diff_results[[s]] <- run_adf(x, "drift") |>
+    mutate(series = s, .before = 1)
+}
+
+bind_rows(adf_diff_results) |>
+  knitr::kable(digits = 2,
+               caption = "ADF test on the first difference of the deseasonalised series")
 ```
 
-**Decision (to fill in):** levels or differences.
+**Decision: levels ($d = 0$).** The ADF test rejects the unit root for every
+series, in both the drift and the trend versions, so the deseasonalised series is
+stationary and the baseline uses $y_t$ in levels. The slow decay of the ACF of
+Brazil and Sao Paulo is not a contradiction: the series is stationary but very
+persistent (after an epidemic or a level shift such as the one from 2022 it
+returns to its seasonal norm, but over many months). Consequence: the lag
+coefficients will be high and the forecasts will return slowly to the seasonal
+profile.
 
 ## 4. Number of lags p
 
@@ -220,11 +288,8 @@ plot_acf(ins, "y_ds", "pacf", lag_max = 30, title = "PACF of the deseasonalised 
 ```
 
 ```{r pacf-diff, fig.width = 10, fig.height = 6}
-ins |>
-  group_by(series) |>
-  mutate(dy_ds = y_ds - lag(y_ds)) |>
-  ungroup() |>
-  plot_acf("dy_ds", "pacf", lag_max = 30, title = "PACF of the differenced deseasonalised series")
+plot_acf(ins, "dy_ds", "pacf", lag_max = 30,
+         title = "PACF of the differenced deseasonalised series")
 ```
 
 ### Information criteria
@@ -236,20 +301,35 @@ the lowest value wins. BIC penalises more and tends to choose fewer lags.
 
 ```{r ic}
 P_MAX <- 8
+ic_results <- list()
 
-ic_table <- ins |>
-  group_by(series) |>
-  group_modify(function(d, key) {
-    for (j in 1:P_MAX) d[[paste0("lag", j)]] <- dplyr::lag(d$y, j)
-    d <- d[-(1:P_MAX), ]
-    map_dfr(1:P_MAX, function(p) {
-      f <- reformulate(c("factor(week)", paste0("lag", 1:p)), response = "y")
-      m <- lm(f, data = d)
-      tibble(p = p, AIC = AIC(m), BIC = BIC(m))
-    })
-  }) |>
-  ungroup()
+for (s in series_kept) {
 
+  # Step 1: the series, with columns lag1 ... lag8 = y one to eight weeks earlier
+  d <- ins |> filter(series == s) |> arrange(SE)
+  for (j in 1:P_MAX) {
+    d[[paste0("lag", j)]] <- dplyr::lag(d$y, j)
+  }
+
+  # Step 2: drop the first 8 weeks, so that every p uses the same weeks
+  d <- d[-(1:P_MAX), ]
+
+  # Step 3: estimate the baseline with p = 1, ..., 8 lags and store AIC and BIC
+  for (p in 1:P_MAX) {
+    # reformulate() writes the formula y ~ factor(week) + lag1 + ... + lagp
+    formula_p <- reformulate(c("factor(week)", paste0("lag", 1:p)), response = "y")
+    model_p   <- lm(formula_p, data = d)
+
+    ic_results[[length(ic_results) + 1]] <- tibble(
+      series = s, p = p, AIC = AIC(model_p), BIC = BIC(model_p)
+    )
+  }
+}
+
+ic_table <- bind_rows(ic_results) |>
+  mutate(series = factor(series, levels = series_kept))
+
+# The p with the lowest AIC and the lowest BIC, for each series
 ic_table |>
   group_by(series) |>
   summarise(p_AIC = p[which.min(AIC)], p_BIC = p[which.min(BIC)], .groups = "drop") |>
@@ -266,5 +346,22 @@ ic_table |>
   labs(x = "Number of lags p", y = NULL, colour = NULL)
 ```
 
-**Decision (to fill in):** number of lags p (same p for every series, or chosen
-per series).
+**Decision: p = 6 for every series.** AIC chooses 6 lags for Brazil and Belo
+Horizonte, 7 for Sao Paulo and 1 for Fortaleza; BIC, which penalises more,
+chooses 2, 1, 6 and 1. Belo Horizonte is the only series where the lags clearly
+matter: both criteria fall up to 6 and then stop. For the other series the
+criteria are almost flat beyond 1 or 2 lags, so the extra lags cost little
+(6 coefficients on about 800 weeks, next to 52 dummies). One value for every
+series keeps the comparison simple. Because a baseline should stay simple and
+BIC prefers 2 lags for Brazil, **p = 2 and p = 6 are compared in the
+rolling-origin cross-validation**, the criterion that matters for forecasting;
+if p = 2 forecasts as well, it is kept for parsimony.
+
+The baseline is therefore
+
+$$
+y_t = \sum_{w=1}^{52} \delta_w \, \mathbb{1}\{week_t = w\}
+      + \sum_{j=1}^{6} \phi_j \, y_{t-j} + arepsilon_t,
+$$
+
+estimated by OLS, with residuals checked by Ljung-Box in `04d_ts_models.Rmd`.

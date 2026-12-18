@@ -74,6 +74,9 @@ target_labels <- c(
 ### Brazil
 
 ```{r plot-candidates-brazil, fig.width = 10, fig.height = 9}
+# pivot_longer() stacks the four candidate columns into one column `value`,
+# with a column `target` saying which candidate each row is, so that each
+# candidate gets its own panel
 ts_kept |>
   filter(series == series_main) |>
   pivot_longer(all_of(names(target_labels)), names_to = "target") |>

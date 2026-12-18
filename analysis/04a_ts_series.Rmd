@@ -78,8 +78,14 @@ dengue_clean |>
   filter(geocode %in% city_codes) |>
   distinct(geocode, municipio_nome)
 
+# geocode %/% 1000000 keeps the first digit of the 7-digit code (e.g. 3550308 -> 3);
+# region_names then turns that digit into the region name (3 -> "Southeast")
 dengue_clean <- dengue_clean |>
-  mutate(region = unname(region_names[as.character(geocode %/% 1000000)]))
+  mutate(
+    region_digit = as.character(geocode %/% 1000000),
+    region       = unname(region_names[region_digit])
+  ) |>
+  select(-region_digit)
 
 stopifnot(!anyNA(dengue_clean$region))
 ```
@@ -106,6 +112,7 @@ aggregate_series <- function(df) {
   df |>
     summarise(
       date             = min(as.Date(data_iniSE)),
+      # the same population-weighted mean for each of the 6 climate variables
       across(all_of(climate_vars), ~ weighted.mean(.x, w = pop)),
       share_receptive  = weighted.mean(receptivo, w = pop),
       share_imputed    = weighted.mean(climate_imputed, w = pop),
@@ -130,6 +137,8 @@ regions <- dengue_clean |>
 
 cities <- dengue_clean |>
   filter(geocode %in% city_codes) |>
+  # match() finds the position of each geocode in city_codes,
+  # names() turns that position into the city name
   mutate(series = names(city_codes)[match(geocode, city_codes)]) |>
   group_by(series, SE) |>
   aggregate_series() |>

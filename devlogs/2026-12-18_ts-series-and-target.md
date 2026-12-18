@@ -39,7 +39,7 @@ Phase 1 of the time series roadmap is done: the weekly series are built, the tar
 ## Open points
 
 -   Sao Paulo: almost no dengue until 2022, then a structural break. Keep it as a case study of the break, or replace it with Rio de Janeiro or Brasilia.
--   Questions for the professor: seasonality by regression on week of year or by (1 - L\^52); ARIMA accepted as the baseline.
+-   Seasonality: settled by the professor's message (time dummies in the model, or the residual of an ancillary regression on the dummies), so week-of-year dummies, not (1 - L\^52).
 
 ## Next steps
 
