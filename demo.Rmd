@@ -1,0 +1,263 @@
+---
+title: "demo"
+author: "dario"
+date: "2026-11-11"
+output: html_document
+---
+
+```{r}
+library(tidyverse)
+library(janitor)
+library(naniar) 
+```
+
+```{r}
+dengue <- readRDS("data/processed/infodengue_dengue.rds")
+View(dengue)
+```
+
+# Column selection
+
+```{r}
+dengue_clean <- dengue %>% 
+  select(data_iniSE, SE, casos, pop, municipio_nome, tempmin, umidmax, receptivo, transmissao, umidmed, umidmin, tempmed, tempmax, geocode) %>% 
+  view()
+```
+
+# NAs analysis 
+
+```{r}
+sum(is.na(dengue_clean))
+```
+
+```{r}
+dengue_clean%>% 
+    miss_var_summary()
+```
+
+```{r}
+climate_vars <- c("tempmin", "tempmed", "tempmax", "umidmin", "umidmed", "umidmax")
+
+# By year: are the NAs concentrated in some period?
+dengue_clean |>
+  mutate(year = SE %/% 100) |>
+  group_by(year) |>
+  summarise(across(all_of(climate_vars), ~ round(100 * mean(is.na(.x)), 1)))
+
+# By municipality: scattered gaps or entire series missing?
+dengue_clean |>
+  group_by(geocode) |>
+  summarise(pct_na = 100 * mean(is.na(tempmed))) |>
+  count(bin = cut(pct_na, c(-Inf, 0, 10, 50, 99.9, 100)))
+
+# Do the variables go missing together?
+naniar::gg_miss_upset(dengue_clean |> select(all_of(climate_vars)), nsets = 6)
+```
+
+```{r}
+# 1. Is 2017 missing in specific weeks for (almost) everyone?
+dengue_clean |>
+  filter(SE %/% 100 == 2017) |>
+  group_by(SE) |>
+  summarise(pct_na = round(100 * mean(is.na(tempmed)), 1)) |>
+  print(n = 53)
+
+# 2. Second tibble from before: distribution of NAs by municipality
+dengue_clean |>
+  group_by(geocode) |>
+  summarise(pct_na = 100 * mean(is.na(tempmed))) |>
+  count(bin = cut(pct_na, c(-Inf, 0, 10, 50, 99.9, 100)))
+```
+
+```{r}
+bad_climate <- dengue_clean |>
+  group_by(geocode) |>
+  summarise(pct_na = 100 * mean(is.na(tempmed))) |>
+  filter(pct_na > 50)
+
+bad_climate |>
+  mutate(uf_code = substr(as.character(geocode), 1, 2)) |>
+  count(uf_code, sort = TRUE)
+```
+
+```{r}
+climate_vars <- c("tempmin", "tempmed", "tempmax", "umidmin", "umidmed", "umidmax")
+
+dengue_simple <- dengue_clean |>
+  select(where(~ !all(is.na(.x)))) |>        # drop entirely empty columns
+  drop_na(all_of(climate_vars))              # drop rows with missing climate
+
+# What we lost (numbers for the limitations section)
+cat("Rows dropped:", nrow(dengue_clean) - nrow(dengue_simple),
+    sprintf("(%.1f%%)\n", 100 * (1 - nrow(dengue_simple) / nrow(dengue_clean))))
+
+dengue_clean |>
+  anti_join(dengue_simple, by = c("geocode", "SE")) |>
+  mutate(uf_code = substr(as.character(geocode), 1, 2)) |>
+  count(uf_code, sort = TRUE) |>
+  head(5)
+
+saveRDS(dengue_simple, here("data", "processed", "dengue_simple.rds"))
+```
+```{r}
+dengue_simple <- read_rds(here("data", "processed", "dengue_simple.rds"))
+view(dengue_simple)
+```
+```{r}
+sum(is.na(dengue_simple))
+```
+```{r}
+dengue_simple %>% 
+    miss_var_summary()
+```
+
+```{r}
+dengue_simple <- dengue_simple %>% 
+  select(!transmissao)
+
+```
+```{r}
+summary(dengue_simple)
+```
+# Sanity checks
+
+```{r}
+temp_vars  <- c("tempmin", "tempmed", "tempmax")
+humid_vars <- c("umidmin", "umidmed", "umidmax")
+
+TEMP_RANGE  <- c(-5, 45)    # Brazil: record high ~45 °C, lows just below 0 in the South
+HUMID_RANGE <- c(0, 100)    # relative humidity, percent
+
+# ---- 1. Out-of-range values: how many per variable? -------------------------
+dengue_simple |>
+  summarise(
+    across(all_of(temp_vars),
+           ~ sum(.x < TEMP_RANGE[1] | .x > TEMP_RANGE[2]), .names = "{.col}_out"),
+    across(all_of(humid_vars),
+           ~ sum(.x < HUMID_RANGE[1] | .x > HUMID_RANGE[2]), .names = "{.col}_out")
+  )
+
+# How far into the tails do the values go?
+dengue_simple |>
+  summarise(across(all_of(c(temp_vars, humid_vars)),
+                   ~ list(quantile(.x, c(0.001, 0.01, 0.99, 0.999))))) |>
+  unnest(everything())
+
+# ---- 2. Internal consistency: min <= mean <= max ----------------------------
+dengue_simple |>
+  summarise(
+    temp_inconsistent  = sum(tempmin > tempmed | tempmed > tempmax),
+    humid_inconsistent = sum(umidmin > umidmed | umidmed > umidmax)
+  )
+
+# ---- 3. Look at the offending rows -----------------------------------------
+dengue_simple |>
+  filter(tempmax > TEMP_RANGE[2] | umidmax > HUMID_RANGE[2]) |>
+  select(geocode, municipio_nome, SE, all_of(c(temp_vars, humid_vars))) |>
+  arrange(desc(umidmax)) |>
+  head(20)
+
+# ---- 4. Population: jumps within a municipality ----------------------------
+pop_jumps <- dengue_simple |>
+  mutate(year = SE %/% 100) |>
+  group_by(geocode, municipio_nome, year) |>
+  summarise(pop = median(pop), .groups = "drop_last") |>
+  mutate(pct_change = 100 * (pop / lag(pop) - 1)) |>
+  ungroup() |>
+  filter(abs(pct_change) > 20)       # >20% in one year is suspicious
+
+nrow(pop_jumps)
+pop_jumps |> arrange(desc(abs(pct_change))) |> head(20)
+```
+
+*TO DO**
+- Truncate humidmax to 100 + compute the humidity average again for those values
+- solve the population jump problem
+
+```{r}
+library(tidyverse)
+library(here)
+library(zoo)
+
+climate_vars <- c("tempmin", "tempmed", "tempmax", "umidmin", "umidmed", "umidmax")
+TEMP_RANGE   <- c(-5, 45)
+HUMID_RANGE  <- c(0, 100)
+N_PROVISIONAL_WEEKS <- 4
+MAX_GAP_WEEKS <- 4
+
+# ---- 1. Columns and time window --------------------------------------------
+last_se <- sort(unique(dengue_clean$SE), decreasing = TRUE)[N_PROVISIONAL_WEEKS + 1]
+
+dengue_model <- dengue_clean |>
+  select(where(~ !all(is.na(.x)))) |>
+  select(-any_of(c("transmissao", "Rt", "p_rt1", "nivel", "nivel_inc",
+                   "notif_accum_year", "receptivo"))) |>
+  filter(SE <= last_se) |>
+  arrange(geocode, SE)
+
+# ---- 2. Impossible values -> NA --------------------------------------------
+dengue_model <- dengue_model |>
+  mutate(
+    across(c(tempmin, tempmed, tempmax),
+           ~ if_else(between(.x, TEMP_RANGE[1], TEMP_RANGE[2]), .x, NA_real_)),
+    across(c(umidmin, umidmed, umidmax),
+           ~ if_else(between(.x, HUMID_RANGE[1], HUMID_RANGE[2]), .x, NA_real_))
+  )
+
+bad_record <- with(dengue_model,
+  (tempmin > tempmed | tempmed > tempmax | umidmin > umidmed | umidmed > umidmax) %in% TRUE)
+dengue_model[bad_record, climate_vars] <- NA
+
+dengue_model <- dengue_model |>
+  mutate(climate_imputed = if_any(all_of(climate_vars), is.na))
+
+# ---- 3. Step 1: short gaps, last observation carried forward (past only) ----
+dengue_model <- dengue_model |>
+  group_by(geocode) |>
+  mutate(across(all_of(climate_vars),
+                ~ na.locf(.x, maxgap = MAX_GAP_WEEKS, na.rm = FALSE))) |>
+  ungroup()
+
+# ---- 4. Step 2: climatology from previous years only ------------------------
+dengue_model <- dengue_model |>
+  mutate(week = SE %% 100, uf_code = substr(as.character(geocode), 1, 2)) |>
+  group_by(geocode, week) |>
+  arrange(SE, .by_group = TRUE) |>
+  mutate(across(all_of(climate_vars), ~ {
+    past_sum <- lag(cumsum(coalesce(.x, 0)), default = 0)
+    past_n   <- lag(cumsum(!is.na(.x)),     default = 0)
+    coalesce(.x, if_else(past_n > 0, past_sum / past_n, NA_real_))
+  })) |>
+  # backup: state mean in the same week
+  group_by(uf_code, SE) |>
+  mutate(across(all_of(climate_vars), ~ coalesce(.x, mean(.x, na.rm = TRUE)))) |>
+  ungroup() |>
+  mutate(across(all_of(climate_vars), ~ if_else(is.nan(.x), NA_real_, .x))) |>
+  arrange(geocode, SE)
+
+# ---- 5. Checks and save -----------------------------------------------------
+dengue_model |> summarise(across(all_of(climate_vars), ~ sum(is.na(.x))))
+dengue_model |> summarise(across(all_of(climate_vars), list(min = min, max = max), na.rm = TRUE))
+mean(dengue_model$climate_imputed)
+
+saveRDS(dengue_model, here("data", "processed", "dengue_model.rds"))
+```
+- CHECK FOR NAs 
+
+```{r}
+library(naniar)
+
+climate_vars <- c("tempmin", "tempmed", "tempmax", "umidmin", "umidmed", "umidmax")
+
+set.seed(123)
+dengue_clean |>
+  slice_sample(n = 100000) |>
+  arrange(SE) |>                                   # sort by date: top = 2010, bottom = 2026
+  select(all_of(climate_vars), casos, pop) |>
+  vis_miss()
+```
+```{r}
+dengue_model |> count(geocode, SE) |> filter(n > 1) |> nrow()   # should be 0
+```
+
+

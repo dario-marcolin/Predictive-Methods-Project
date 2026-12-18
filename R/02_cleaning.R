@@ -23,14 +23,26 @@
 #' Pipeline:
 #' 
 #' 1. Drop empty, technical, leakage and constant columns.
-#' 2. Drop the last provisional weeks.
+#' 2. Drop the last provisional weeks and epidemiological week 53.
 #' 3. Out-of-range and inconsistent climate values -> NA.
 #' 4. Flag the rows whose climate will be imputed.
 #' 5. Impute climate using **past information only** (no look-ahead bias):
 #'    short gaps (LOCF), climatology of earlier years, state mean, national mean.
 #' 6. Checks and save.
 #' 
-## ----setup, message = FALSE, warning = FALSE----------------------------------
+#' ### Decisions agreed with the professor (December 2026)
+#' 
+#' The four cleaning points left open in the devlog of 2026-11-18 were discussed
+#' with the professor. Only the first one changes the data.
+#' 
+#' | Open point | Decision | Where |
+#' |---|---|---|
+#' | Epidemiological week 53 (2014, 2020, 2025) | **drop it**, so every year has 52 weeks (`ts(frequency = 52)`) | section 2 |
+#' | Population jumps in 2023 (481 municipalities, 2022 census) | **keep `pop` as published** for now | no change |
+#' | Order min <= mean <= max broken after imputation (~0.9% of rows) | **leave it**, only reported | section 6 |
+#' | Extreme incidence (max 7,103 per 100k, 2023-2024) | **keep them**: real epidemics, not errors | no change |
+#' 
+## ----setup, message = FALSE, warning = FALSE----------------------------------------------------------------------------------
 library(tidyverse)
 library(here)
 library(zoo)         # na.locf()
@@ -39,7 +51,7 @@ library(data.table)  # fast grouped operations for the imputation
 #' 
 #' ## Parameters
 #' 
-## ----parameters---------------------------------------------------------------
+## ----parameters---------------------------------------------------------------------------------------------------------------
 climate_vars <- c("tempmin", "tempmed", "tempmax", "umidmin", "umidmed", "umidmax")
 temp_vars    <- c("tempmin", "tempmed", "tempmax")
 humid_vars   <- c("umidmin", "umidmed", "umidmax")
@@ -52,7 +64,7 @@ MAX_GAP_WEEKS       <- 4           # longest gap filled by last observation carr
 #' 
 #' ## Import
 #' 
-## ----import-------------------------------------------------------------------
+## ----import-------------------------------------------------------------------------------------------------------------------
 dengue_raw <- readRDS(here("data", "processed", "infodengue_dengue.rds"))
 dim(dengue_raw)
 
@@ -70,7 +82,7 @@ dim(dengue_raw)
 #' Instead of listing what to drop, we keep the columns we need: anything new
 #' returned by the API is ignored. Helper columns are added for later use.
 #' 
-## ----columns------------------------------------------------------------------
+## ----columns------------------------------------------------------------------------------------------------------------------
 dengue_clean <- dengue_raw |>
   select(geocode, municipio_nome, SE, data_iniSE, casos, pop, all_of(climate_vars)) |>
   mutate(
@@ -84,17 +96,38 @@ rm(dengue_raw)
 names(dengue_clean)
 
 #' 
-#' ## 2. Drop the provisional weeks
+#' ## 2. Drop the provisional weeks and week 53
 #' 
 #' The last weeks are still being updated with late notifications, so their case
 #' counts are too low.
 #' 
-## ----provisional-weeks--------------------------------------------------------
+## ----provisional-weeks--------------------------------------------------------------------------------------------------------
 last_se <- sort(unique(dengue_clean$SE), decreasing = TRUE)[N_PROVISIONAL_WEEKS + 1]
 
 dengue_clean <- dengue_clean |> filter(SE <= last_se)
 
 cat("Last week kept: SE", last_se, "\n")
+
+#' 
+#' Epidemiological week 53 only exists in some years (2014, 2020 and 2025). It is
+#' dropped, as agreed with the professor, so that every year has exactly 52 weeks
+#' for the weekly time series. It is dropped **before** the imputation, so the
+#' climatology (same week of the earlier years) and the carried-forward values are
+#' computed on 52-week years only.
+#' 
+#' Consequence: the cases of week 53 are lost, so the yearly totals of 2014, 2020
+#' and 2025 cover 52 weeks instead of 53 (relevant for the cross-section, which
+#' aggregates by year).
+#' 
+## ----drop-week-53-------------------------------------------------------------------------------------------------------------
+week53 <- dengue_clean |> filter(week == 53)
+
+cat("Week 53 rows dropped:", nrow(week53),
+    "| years:", paste(sort(unique(week53$year)), collapse = ", "),
+    "| cases dropped:", sum(week53$casos), "\n")
+
+dengue_clean <- dengue_clean |> filter(week != 53)
+rm(week53)
 
 #' 
 #' ## 3. Impossible climate values -> NA
@@ -108,7 +141,7 @@ cat("Last week kept: SE", last_se, "\n")
 #' 
 #' These NAs are then imputed like the original ones.
 #' 
-## ----impossible-values--------------------------------------------------------
+## ----impossible-values--------------------------------------------------------------------------------------------------------
 n_na_before <- sum(is.na(dengue_clean[climate_vars]))
 
 dengue_clean <- dengue_clean |>
@@ -134,7 +167,7 @@ cat("New climate NAs created:", sum(is.na(dengue_clean[climate_vars])) - n_na_be
 #' `climate_imputed = TRUE` for every row with at least one missing climate value.
 #' It is used later to compare prediction errors on imputed vs observed rows.
 #' 
-## ----flag---------------------------------------------------------------------
+## ----flag---------------------------------------------------------------------------------------------------------------------
 dengue_clean <- dengue_clean |>
   mutate(climate_imputed = if_any(all_of(climate_vars), is.na))
 
@@ -152,7 +185,7 @@ dengue_clean |>
 #' municipality x week-of-year groups: `data.table` does them in seconds, where
 #' `dplyr` takes several minutes.
 #' 
-## ----to-data-table------------------------------------------------------------
+## ----to-data-table------------------------------------------------------------------------------------------------------------
 dt <- as.data.table(dengue_clean)
 setorder(dt, geocode, SE)
 
@@ -166,7 +199,7 @@ setorder(dt, geocode, SE)
 #' Inside a `geocode x week` group the rows are ordered by year, so
 #' `shift(cumsum())` gives the sum over the earlier years only.
 #' 
-## ----climatology--------------------------------------------------------------
+## ----climatology--------------------------------------------------------------------------------------------------------------
 past_mean <- function(x) {
   past_sum <- shift(cumsum(fcoalesce(x, 0)), fill = 0)
   past_n   <- shift(cumsum(!is.na(x)),       fill = 0)
@@ -182,14 +215,14 @@ dt[, (clim_vars) := lapply(.SD, past_mean), by = .(geocode, week), .SDcols = cli
 #' Within each municipality, gaps of at most `MAX_GAP_WEEKS` weeks take the last
 #' observed value.
 #' 
-## ----locf---------------------------------------------------------------------
+## ----locf---------------------------------------------------------------------------------------------------------------------
 dt[, (climate_vars) := lapply(.SD, na.locf, maxgap = MAX_GAP_WEEKS, na.rm = FALSE),
    by = geocode, .SDcols = climate_vars]
 
 #' 
 #' ### Step 2: climatology
 #' 
-## ----fill-climatology---------------------------------------------------------
+## ----fill-climatology---------------------------------------------------------------------------------------------------------
 for (v in climate_vars) {
   set(dt, j = v, value = fcoalesce(dt[[v]], dt[[paste0(v, "_clim")]]))
 }
@@ -202,7 +235,7 @@ dt[, (clim_vars) := NULL]
 #' week-of-year history is missing. Mean over the other municipalities in the same
 #' week: contemporaneous, not future, information.
 #' 
-## ----fill-backups-------------------------------------------------------------
+## ----fill-backups-------------------------------------------------------------------------------------------------------------
 same_week_mean <- function(x) {
   m <- mean(x, na.rm = TRUE)
   fcoalesce(x, if (is.nan(m)) NA_real_ else m)
@@ -217,7 +250,7 @@ rm(dt)
 #' 
 #' ## 6. Checks
 #' 
-## ----checks-------------------------------------------------------------------
+## ----checks-------------------------------------------------------------------------------------------------------------------
 # No missing values left in any column
 na_left <- dengue_clean |> summarise(across(everything(), ~ sum(is.na(.x))))
 na_left
@@ -231,6 +264,9 @@ dengue_clean |>
 # One row per municipality-week
 stopifnot(anyDuplicated(dengue_clean[c("geocode", "SE")]) == 0)
 
+# No epidemiological week 53: every year has weeks 1 to 52 only
+stopifnot(!any(dengue_clean$week == 53))
+
 # Size of the final dataset
 cat("Rows:", nrow(dengue_clean),
     "| municipalities:", n_distinct(dengue_clean$geocode),
@@ -239,9 +275,11 @@ cat("Rows:", nrow(dengue_clean),
 
 #' 
 #' Imputation can break the min <= mean <= max order (each variable is filled on
-#' its own). This is only reported, not corrected.
+#' its own). As agreed with the professor, this is only reported, not corrected:
+#' it concerns about 0.9% of the rows, and it becomes minor once the climate is
+#' aggregated to state or national level for the time series.
 #' 
-## ----consistency-after--------------------------------------------------------
+## ----consistency-after--------------------------------------------------------------------------------------------------------
 dengue_clean |>
   summarise(
     temp_inconsistent  = sum(tempmin > tempmed | tempmed > tempmax),
@@ -251,6 +289,6 @@ dengue_clean |>
 #' 
 #' ## Save
 #' 
-## ----save---------------------------------------------------------------------
+## ----save---------------------------------------------------------------------------------------------------------------------
 saveRDS(dengue_clean, here("data", "processed", "dengue_clean.rds"))
 

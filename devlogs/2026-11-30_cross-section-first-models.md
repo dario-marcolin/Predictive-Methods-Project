@@ -1,5 +1,5 @@
 ---
-title: "devlogs/2026-11-30.md"
+title: "devlogs/2026-11-30_cross-section-first-models.md"
 output: html_document
 date: "2026-11-30"
 ---

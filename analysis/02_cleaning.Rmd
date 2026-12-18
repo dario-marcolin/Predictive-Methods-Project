@@ -23,12 +23,24 @@ knitr::purl("analysis/02_cleaning.Rmd", output = "R/02_cleaning.R", documentatio
 Pipeline:
 
 1. Drop empty, technical, leakage and constant columns.
-2. Drop the last provisional weeks.
+2. Drop the last provisional weeks and epidemiological week 53.
 3. Out-of-range and inconsistent climate values -> NA.
 4. Flag the rows whose climate will be imputed.
 5. Impute climate using **past information only** (no look-ahead bias):
    short gaps (LOCF), climatology of earlier years, state mean, national mean.
 6. Checks and save.
+
+### Decisions agreed with the professor (December 2026)
+
+The four cleaning points left open in the devlog of 2026-11-18 were discussed
+with the professor. Only the first one changes the data.
+
+| Open point | Decision | Where |
+|---|---|---|
+| Epidemiological week 53 (2014, 2020, 2025) | **drop it**, so every year has 52 weeks (`ts(frequency = 52)`) | section 2 |
+| Population jumps in 2023 (481 municipalities, 2022 census) | **keep `pop` as published** for now | no change |
+| Order min <= mean <= max broken after imputation (~0.9% of rows) | **leave it**, only reported | section 6 |
+| Extreme incidence (max 7,103 per 100k, 2023-2024) | **keep them**: real epidemics, not errors | no change |
 
 ```{r setup, message = FALSE, warning = FALSE}
 library(tidyverse)
@@ -84,7 +96,7 @@ rm(dengue_raw)
 names(dengue_clean)
 ```
 
-## 2. Drop the provisional weeks
+## 2. Drop the provisional weeks and week 53
 
 The last weeks are still being updated with late notifications, so their case
 counts are too low.
@@ -95,6 +107,27 @@ last_se <- sort(unique(dengue_clean$SE), decreasing = TRUE)[N_PROVISIONAL_WEEKS 
 dengue_clean <- dengue_clean |> filter(SE <= last_se)
 
 cat("Last week kept: SE", last_se, "\n")
+```
+
+Epidemiological week 53 only exists in some years (2014, 2020 and 2025). It is
+dropped, as agreed with the professor, so that every year has exactly 52 weeks
+for the weekly time series. It is dropped **before** the imputation, so the
+climatology (same week of the earlier years) and the carried-forward values are
+computed on 52-week years only.
+
+Consequence: the cases of week 53 are lost, so the yearly totals of 2014, 2020
+and 2025 cover 52 weeks instead of 53 (relevant for the cross-section, which
+aggregates by year).
+
+```{r drop-week-53}
+week53 <- dengue_clean |> filter(week == 53)
+
+cat("Week 53 rows dropped:", nrow(week53),
+    "| years:", paste(sort(unique(week53$year)), collapse = ", "),
+    "| cases dropped:", sum(week53$casos), "\n")
+
+dengue_clean <- dengue_clean |> filter(week != 53)
+rm(week53)
 ```
 
 ## 3. Impossible climate values -> NA
@@ -231,6 +264,9 @@ dengue_clean |>
 # One row per municipality-week
 stopifnot(anyDuplicated(dengue_clean[c("geocode", "SE")]) == 0)
 
+# No epidemiological week 53: every year has weeks 1 to 52 only
+stopifnot(!any(dengue_clean$week == 53))
+
 # Size of the final dataset
 cat("Rows:", nrow(dengue_clean),
     "| municipalities:", n_distinct(dengue_clean$geocode),
@@ -239,7 +275,9 @@ cat("Rows:", nrow(dengue_clean),
 ```
 
 Imputation can break the min <= mean <= max order (each variable is filled on
-its own). This is only reported, not corrected.
+its own). As agreed with the professor, this is only reported, not corrected:
+it concerns about 0.9% of the rows, and it becomes minor once the climate is
+aggregated to state or national level for the time series.
 
 ```{r consistency-after}
 dengue_clean |>
