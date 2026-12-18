@@ -77,15 +77,16 @@ dim(dengue_raw)
 | Technical | `id`, `Localidade_id`, `versao_modelo`, `tweet`, `municipio_geocodigo` | drop |
 | Derived from cases (leakage) | `Rt`, `p_rt1`, `nivel`, `nivel_inc`, `transmissao`, `notif_accum_year`, `casos_est`, `casos_est_min/max` | drop |
 | Constant | `disease` | drop |
-| Climate receptivity | `receptivo` | dropped from the baseline for simplicity |
+| Climate receptivity | `receptivo` | **kept** (re-added on 2026-12-18): 0/1 dummy derived from temperature, not leakage; candidate regressor or regime transition variable for the time series |
 
 Instead of listing what to drop, we keep the columns we need: anything new
 returned by the API is ignored. Helper columns are added for later use.
 
 ```{r columns}
 dengue_clean <- dengue_raw |>
-  select(geocode, municipio_nome, SE, data_iniSE, casos, pop, all_of(climate_vars)) |>
+  select(geocode, municipio_nome, SE, data_iniSE, casos, pop, all_of(climate_vars), receptivo) |>
   mutate(
+    receptivo = as.integer(receptivo),         # raw values are 0/1, sometimes written 0.0/1.0
     uf_code = as.integer(geocode %/% 100000),  # first 2 digits of the IBGE code = state
     year    = as.integer(SE %/% 100),          # SE is YYYYWW
     week    = as.integer(SE %% 100)
@@ -243,6 +244,32 @@ same_week_mean <- function(x) {
 
 dt[, (climate_vars) := lapply(.SD, same_week_mean), by = .(uf_code, SE), .SDcols = climate_vars]
 dt[, (climate_vars) := lapply(.SD, same_week_mean), by = SE,             .SDcols = climate_vars]
+```
+
+### Climate receptivity (`receptivo`)
+
+`receptivo` is a 0/1 dummy computed by InfoDengue from temperature (1 = climate
+favourable to transmission). It has very few NAs (about 0.05% of rows), so a
+simple past-only rule is enough:
+
+- last observed value of the same municipality (no gap limit);
+- if still missing (start of a series), majority value of the state in the same
+  week, then of the country.
+
+These rows are not added to `climate_imputed`, which refers to the six climate
+variables.
+
+```{r fill-receptivo}
+cat("receptivo NAs before:", sum(is.na(dt$receptivo)), "\n")
+
+same_week_majority <- function(x) {
+  m <- mean(x, na.rm = TRUE)
+  fcoalesce(x, if (is.nan(m)) NA_integer_ else as.integer(round(m)))
+}
+
+dt[, receptivo := na.locf(receptivo, na.rm = FALSE), by = geocode]
+dt[, receptivo := same_week_majority(receptivo), by = .(uf_code, SE)]
+dt[, receptivo := same_week_majority(receptivo), by = SE]
 
 dengue_clean <- as_tibble(dt)
 rm(dt)
@@ -266,6 +293,9 @@ stopifnot(anyDuplicated(dengue_clean[c("geocode", "SE")]) == 0)
 
 # No epidemiological week 53: every year has weeks 1 to 52 only
 stopifnot(!any(dengue_clean$week == 53))
+
+# receptivo is a 0/1 dummy
+stopifnot(all(dengue_clean$receptivo %in% c(0L, 1L)))
 
 # Size of the final dataset
 cat("Rows:", nrow(dengue_clean),

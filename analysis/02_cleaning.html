@@ -381,6 +381,8 @@ short gaps, last observation carried forward</a></li>
 climatology</a></li>
 <li><a href="#backups-state-mean-then-national-mean-in-the-same-week" id="toc-backups-state-mean-then-national-mean-in-the-same-week">Backups:
 state mean, then national mean, in the same week</a></li>
+<li><a href="#climate-receptivity-receptivo" id="toc-climate-receptivity-receptivo">Climate receptivity
+(<code>receptivo</code>)</a></li>
 </ul></li>
 <li><a href="#checks" id="toc-checks">6. Checks</a></li>
 <li><a href="#save" id="toc-save">Save</a></li>
@@ -515,7 +517,9 @@ dim(dengue_raw)</code></pre>
 <tr class="odd">
 <td>Climate receptivity</td>
 <td><code>receptivo</code></td>
-<td>dropped from the baseline for simplicity</td>
+<td><strong>kept</strong> (re-added on 2026-12-18): 0/1 dummy derived
+from temperature, not leakage; candidate regressor or regime transition
+variable for the time series</td>
 </tr>
 </tbody>
 </table>
@@ -523,8 +527,9 @@ dim(dengue_raw)</code></pre>
 anything new returned by the API is ignored. Helper columns are added
 for later use.</p>
 <pre class="r"><code>dengue_clean &lt;- dengue_raw |&gt;
-  select(geocode, municipio_nome, SE, data_iniSE, casos, pop, all_of(climate_vars)) |&gt;
+  select(geocode, municipio_nome, SE, data_iniSE, casos, pop, all_of(climate_vars), receptivo) |&gt;
   mutate(
+    receptivo = as.integer(receptivo),         # raw values are 0/1, sometimes written 0.0/1.0
     uf_code = as.integer(geocode %/% 100000),  # first 2 digits of the IBGE code = state
     year    = as.integer(SE %/% 100),          # SE is YYYYWW
     week    = as.integer(SE %% 100)
@@ -536,7 +541,7 @@ names(dengue_clean)</code></pre>
 <pre><code>##  [1] &quot;geocode&quot;        &quot;municipio_nome&quot; &quot;SE&quot;             &quot;data_iniSE&quot;    
 ##  [5] &quot;casos&quot;          &quot;pop&quot;            &quot;tempmin&quot;        &quot;tempmed&quot;       
 ##  [9] &quot;tempmax&quot;        &quot;umidmin&quot;        &quot;umidmed&quot;        &quot;umidmax&quot;       
-## [13] &quot;uf_code&quot;        &quot;year&quot;           &quot;week&quot;</code></pre>
+## [13] &quot;receptivo&quot;      &quot;uf_code&quot;        &quot;year&quot;           &quot;week&quot;</code></pre>
 </div>
 <div id="drop-the-provisional-weeks-and-week-53" class="section level2">
 <h2>2. Drop the provisional weeks and week 53</h2>
@@ -666,7 +671,30 @@ information.</p>
 }
 
 dt[, (climate_vars) := lapply(.SD, same_week_mean), by = .(uf_code, SE), .SDcols = climate_vars]
-dt[, (climate_vars) := lapply(.SD, same_week_mean), by = SE,             .SDcols = climate_vars]
+dt[, (climate_vars) := lapply(.SD, same_week_mean), by = SE,             .SDcols = climate_vars]</code></pre>
+</div>
+<div id="climate-receptivity-receptivo" class="section level3">
+<h3>Climate receptivity (<code>receptivo</code>)</h3>
+<p><code>receptivo</code> is a 0/1 dummy computed by InfoDengue from
+temperature (1 = climate favourable to transmission). It has very few
+NAs (about 0.05% of rows), so a simple past-only rule is enough:</p>
+<ul>
+<li>last observed value of the same municipality (no gap limit);</li>
+<li>if still missing (start of a series), majority value of the state in
+the same week, then of the country.</li>
+</ul>
+<p>These rows are not added to <code>climate_imputed</code>, which
+refers to the six climate variables.</p>
+<pre class="r"><code>cat(&quot;receptivo NAs before:&quot;, sum(is.na(dt$receptivo)), &quot;\n&quot;)</code></pre>
+<pre><code>## receptivo NAs before: 2464</code></pre>
+<pre class="r"><code>same_week_majority &lt;- function(x) {
+  m &lt;- mean(x, na.rm = TRUE)
+  fcoalesce(x, if (is.nan(m)) NA_integer_ else as.integer(round(m)))
+}
+
+dt[, receptivo := na.locf(receptivo, na.rm = FALSE), by = geocode]
+dt[, receptivo := same_week_majority(receptivo), by = .(uf_code, SE)]
+dt[, receptivo := same_week_majority(receptivo), by = SE]
 
 dengue_clean &lt;- as_tibble(dt)
 rm(dt)</code></pre>
@@ -677,12 +705,13 @@ rm(dt)</code></pre>
 <pre class="r"><code># No missing values left in any column
 na_left &lt;- dengue_clean |&gt; summarise(across(everything(), ~ sum(is.na(.x))))
 na_left</code></pre>
-<pre><code>## # A tibble: 1 × 16
+<pre><code>## # A tibble: 1 × 17
 ##   geocode municipio_nome    SE data_iniSE casos   pop tempmin tempmed tempmax
 ##     &lt;int&gt;          &lt;int&gt; &lt;int&gt;      &lt;int&gt; &lt;int&gt; &lt;int&gt;   &lt;int&gt;   &lt;int&gt;   &lt;int&gt;
 ## 1       0              0     0          0     0     0       0       0       0
-## # ℹ 7 more variables: umidmin &lt;int&gt;, umidmed &lt;int&gt;, umidmax &lt;int&gt;,
-## #   uf_code &lt;int&gt;, year &lt;int&gt;, week &lt;int&gt;, climate_imputed &lt;int&gt;</code></pre>
+## # ℹ 8 more variables: umidmin &lt;int&gt;, umidmed &lt;int&gt;, umidmax &lt;int&gt;,
+## #   receptivo &lt;int&gt;, uf_code &lt;int&gt;, year &lt;int&gt;, week &lt;int&gt;,
+## #   climate_imputed &lt;int&gt;</code></pre>
 <pre class="r"><code>stopifnot(all(na_left == 0))
 
 # Climate values inside the plausible ranges
@@ -709,6 +738,9 @@ stopifnot(anyDuplicated(dengue_clean[c(&quot;geocode&quot;, &quot;SE&quot;)]) ==
 
 # No epidemiological week 53: every year has weeks 1 to 52 only
 stopifnot(!any(dengue_clean$week == 53))
+
+# receptivo is a 0/1 dummy
+stopifnot(all(dengue_clean$receptivo %in% c(0L, 1L)))
 
 # Size of the final dataset
 cat(&quot;Rows:&quot;, nrow(dengue_clean),

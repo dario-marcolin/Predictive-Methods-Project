@@ -1,0 +1,425 @@
+---
+title: "04b - Time series: choice of the target variable"
+author: "Predictive Methods group"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+Phase 1 of the time series roadmap, second part. The series are fixed in
+`04a_ts_series.Rmd` (main: Brazil; robustness: Sao Paulo, Belo
+Horizonte, Fortaleza). This notebook chooses **one target variable, the
+same for every series**, among four candidates:
+
+| Candidate | Definition | Pros | Cons |
+|----|----|----|----|
+| Raw cases | $y_t = casos_t$ | easy to read | variance explodes in epidemics; poor fit for ARMA-type models |
+| Log cases | $y_t = \log(1 + casos_t)$ | stabilises the variance; needs no population | population growth ends up in the trend |
+| Log incidence | $y_t = \log(1 + 10^5 \, casos_t / pop_t)$ | removes population growth | depends on the quality of the `pop` series |
+| Weekly growth | $\log(1 + casos_t) - \log(1 + casos_{t-1})$ | closer to stationary | harder to communicate; same as differencing the log, which Phase 2 decides anyway |
+
+Questions answered below:
+
+1.  Is `pop` a real yearly series, and how large is its 2023 break?
+    (section 2)
+2.  Does the log stabilise the variance? (section 4)
+3.  Reporting shifts (COVID-19), epidemic peaks and imputed-climate
+    weeks that the target must live with (section 5).
+
+This notebook only analyses: it does not save data, and no script is
+generated from it.
+
+```{r setup, message = FALSE, warning = FALSE}
+library(tidyverse)
+library(here)
+
+ts_series <- readRDS(here("data", "processed", "ts_series.rds"))
+stopifnot(!any(ts_series$week == 53))
+
+series_main       <- "Brazil"
+series_robustness <- c("Sao Paulo", "Belo Horizonte", "Fortaleza")
+series_kept       <- c(series_main, series_robustness)
+
+ts_kept <- ts_series |>
+  filter(series %in% series_kept) |>
+  mutate(series = fct_drop(series))
+```
+
+## 1. The four candidates
+
+```{r candidates}
+ts_kept <- ts_kept |>
+  group_by(series) |>
+  arrange(SE, .by_group = TRUE) |>
+  mutate(
+    raw_cases     = casos,
+    log_cases     = log1p(casos),
+    log_incidence = log1p(1e5 * casos / pop),
+    growth        = log_cases - lag(log_cases)
+  ) |>
+  ungroup()
+
+target_labels <- c(
+  raw_cases     = "Raw cases",
+  log_cases     = "log(1 + cases)",
+  log_incidence = "log(1 + incidence per 100k)",
+  growth        = "Weekly growth of log cases"
+)
+```
+
+### Brazil
+
+```{r plot-candidates-brazil, fig.width = 10, fig.height = 9}
+ts_kept |>
+  filter(series == series_main) |>
+  pivot_longer(all_of(names(target_labels)), names_to = "target") |>
+  mutate(target = factor(target_labels[target], levels = target_labels)) |>
+  ggplot(aes(date, value)) +
+  geom_line(linewidth = 0.3, na.rm = TRUE) +
+  facet_wrap(~ target, ncol = 1, scales = "free_y") +
+  labs(x = NULL, y = NULL, title = "Brazil: the four target candidates")
+```
+
+### Robustness cities
+
+```{r plot-candidates-cities, fig.width = 10, fig.height = 9}
+ts_kept |>
+  filter(series %in% series_robustness) |>
+  pivot_longer(all_of(names(target_labels)), names_to = "target") |>
+  mutate(target = factor(target_labels[target], levels = target_labels)) |>
+  ggplot(aes(date, value)) +
+  geom_line(linewidth = 0.3, na.rm = TRUE) +
+  facet_grid(target ~ series, scales = "free_y") +
+  labs(x = NULL, y = NULL)
+```
+
+## 2. The population series
+
+Log cases and log incidence differ only through `pop`:
+$\log(10^5 casos_t / pop_t) = \log casos_t - \log pop_t + \text{const}$
+(up to the `1 +`). So the choice depends on whether `pop` adds real
+information: a smooth yearly series that removes population growth, or a
+series with artificial jumps.
+
+```{r pop-by-year}
+pop_by_year <- ts_kept |>
+  group_by(series, year) |>
+  summarise(
+    pop          = first(pop),
+    n_pop_values = n_distinct(pop),   # 1 = one population figure per year
+    .groups = "drop"
+  ) |>
+  group_by(series) |>
+  mutate(change_pct = 100 * (pop / lag(pop) - 1)) |>
+  ungroup()
+
+pop_by_year |>
+  filter(series == series_main) |>
+  knitr::kable(digits = 2, format.args = list(big.mark = ","),
+               caption = "Brazil: population used by InfoDengue, by year")
+```
+
+```{r plot-pop, fig.width = 10, fig.height = 5}
+ts_kept |>
+  ggplot(aes(date, pop / 1e6)) +
+  geom_step() +
+  facet_wrap(~ series, scales = "free_y") +
+  labs(x = NULL, y = "Population (millions)",
+       title = "Population used by InfoDengue")
+```
+
+For reference, IBGE counts about **190.8 million** inhabitants in the
+2010 census and **203.1 million** in the 2022 census.
+
+How much of the log-incidence series comes from `pop`: the gap between
+the two log targets over time. A flat gap means that incidence only
+rescales the cases; steps in the gap are population breaks that would
+enter the target.
+
+```{r plot-gap, fig.width = 10, fig.height = 4}
+ts_kept |>
+  mutate(gap = log_cases - log_incidence) |>
+  ggplot(aes(date, gap)) +
+  geom_line() +
+  facet_wrap(~ series, scales = "free_y") +
+  labs(x = NULL, y = "log(1 + cases) - log(1 + incidence)",
+       title = "Contribution of the population to the log-incidence target")
+```
+
+## 3. Does the target have zero weeks?
+
+`log(1 + x)` handles zeros, but many zeros would make a log target
+behave badly.
+
+```{r zeros}
+ts_kept |>
+  group_by(series) |>
+  summarise(
+    zero_weeks  = sum(casos == 0),
+    under_10    = sum(casos < 10),
+    min_cases   = min(casos),
+    .groups = "drop"
+  )
+```
+
+## 4. Variance stabilisation
+
+If the standard deviation grows in proportion to the level (epidemic
+years are both higher and more volatile), the log is the
+variance-stabilising transformation. We compute the mean and the
+standard deviation of the weekly series within each year, and regress
+log(sd) on log(mean): a slope near **1** supports the log; a slope near
+0 would mean the raw series is already fine.
+
+```{r mean-sd}
+mean_sd <- ts_kept |>
+  group_by(series, year) |>
+  summarise(
+    mean_raw = mean(raw_cases), sd_raw = sd(raw_cases),
+    mean_log = mean(log_cases), sd_log = sd(log_cases),
+    .groups = "drop"
+  )
+
+mean_sd |>
+  group_by(series) |>
+  summarise(
+    slope_raw = coef(lm(log(sd_raw) ~ log(mean_raw)))[2],
+    slope_log = coef(lm(log(sd_log) ~ log(mean_log)))[2],
+    .groups = "drop"
+  ) |>
+  knitr::kable(digits = 2,
+               caption = "Slope of log(sd) on log(mean), yearly values")
+```
+
+```{r plot-mean-sd, fig.width = 10, fig.height = 4.5}
+bind_rows(
+  mean_sd |> transmute(series, year, scale = "Raw cases", mean = mean_raw, sd = sd_raw),
+  mean_sd |> transmute(series, year, scale = "log(1 + cases)", mean = mean_log, sd = sd_log)
+) |>
+  ggplot(aes(mean, sd, colour = series)) +
+  geom_point() +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.4, formula = y ~ x) +
+  scale_x_log10() + scale_y_log10() +
+  facet_wrap(~ scale, scales = "free") +
+  labs(x = "Yearly mean (log scale)", y = "Yearly sd (log scale)", colour = NULL)
+```
+
+## 5. What the target has to live with
+
+### Yearly totals and the COVID-19 period
+
+Under-notification is expected in 2020-2021, when health services and
+people's behaviour changed. An unusual drop would be a reporting shift,
+not an epidemiological one, and should be noted in the limitations.
+
+```{r yearly-totals, fig.width = 10, fig.height = 5}
+yearly <- ts_kept |>
+  group_by(series, year) |>
+  summarise(cases = sum(casos), .groups = "drop")
+
+yearly |>
+  ggplot(aes(factor(year), cases / 1e3)) +
+  geom_col() +
+  facet_wrap(~ series, scales = "free_y") +
+  labs(x = NULL, y = "Cases (thousands)", title = "Yearly cases (52 weeks per year)") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5))
+```
+
+Note: 2026 stops at week 38, so its total is not comparable.
+
+### Epidemic peaks
+
+Size and timing of the yearly peak, relative to the median year. The
+roadmap expects large epidemics in 2015-2016, 2019 and 2023-2024.
+
+```{r peaks}
+peaks <- ts_kept |>
+  group_by(series, year) |>
+  slice_max(casos, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  select(series, year, peak_week = week, peak_cases = casos) |>
+  group_by(series) |>
+  mutate(peak_vs_median = peak_cases / median(peak_cases)) |>
+  ungroup()
+
+peaks |>
+  filter(series == series_main) |>
+  knitr::kable(digits = 1, format.args = list(big.mark = ","),
+               caption = "Brazil: yearly peak week and size")
+
+peaks |>
+  ggplot(aes(year, peak_week, size = peak_vs_median)) +
+  geom_point(alpha = 0.6) +
+  facet_wrap(~ series) +
+  labs(x = NULL, y = "Epidemiological week of the peak",
+       size = "Peak / median peak", title = "Timing and size of the yearly peak")
+```
+
+### Isolated jumps in the weekly growth
+
+The growth panel of Brazil shows single-week jumps (up to +1 or +2 in
+log, i.e. cases multiplied by 3 to 7 in one week), often followed by a
+fall back. They seem to fall at the turn of the year, which would point
+to a **reporting artefact** (e.g. the surveillance system switching to
+the new notification year) rather than to the epidemic itself. An ARIMA
+would treat them as real shocks, so we list them.
+
+A jump followed by an opposite move of similar size (`next_growth`) is a
+one-week spike or dip; a jump that is not reversed is a level shift.
+
+```{r jumps}
+jumps <- ts_kept |>
+  group_by(series) |>
+  arrange(SE, .by_group = TRUE) |>
+  mutate(
+    cases_before = lag(casos),
+    cases_after  = lead(casos),
+    next_growth  = lead(growth)
+  ) |>
+  ungroup() |>
+  filter(abs(growth) > 0.5) |>
+  select(series, SE, date, week, cases_before, casos, cases_after,
+         growth, next_growth)
+
+jumps |>
+  knitr::kable(digits = 2, format.args = list(big.mark = ","),
+               caption = "Weeks with |weekly growth of log cases| > 0.5")
+
+# Where in the year do the jumps fall?
+jumps |> count(series, week, name = "n_jumps") |> arrange(series, week)
+```
+
+If the jumps concentrate in the first weeks of the year, the mean
+absolute growth by week of the year shows it as a spike at weeks 1-2:
+
+```{r plot-growth-by-week, fig.width = 10, fig.height = 4.5}
+ts_kept |>
+  filter(!is.na(growth)) |>
+  group_by(series, week) |>
+  summarise(mean_abs_growth = mean(abs(growth)), .groups = "drop") |>
+  ggplot(aes(week, mean_abs_growth)) +
+  geom_col() +
+  facet_wrap(~ series) +
+  labs(x = "Epidemiological week", y = "Mean |weekly growth|",
+       title = "Size of the weekly changes by week of the year")
+```
+
+### Weeks with imputed climate
+
+In `04a`, every series reaches 100% of imputed climate in at least one
+week. Which weeks are they? They matter for the climate regressors, not
+for the target itself, but they should be marked on the diagnostic
+plots.
+
+```{r imputed-weeks}
+ts_kept |>
+  filter(share_imputed > 0.5) |>
+  count(series, year, name = "weeks_over_50pct_imputed") |>
+  pivot_wider(names_from = series, values_from = weeks_over_50pct_imputed,
+              values_fill = 0)
+```
+
+```{r plot-imputed-weeks, fig.width = 10, fig.height = 5}
+ts_kept |>
+  ggplot(aes(date, log_cases)) +
+  geom_rect(
+    data = ts_kept |> filter(share_imputed > 0.5),
+    aes(xmin = date, xmax = date + 7, ymin = -Inf, ymax = Inf),
+    inherit.aes = FALSE, fill = "orange", alpha = 0.4
+  ) +
+  geom_line(linewidth = 0.3) +
+  facet_wrap(~ series, scales = "free_y") +
+  labs(x = NULL, y = "log(1 + cases)",
+       title = "Weeks with more than 50% imputed climate (orange)")
+```
+
+## 6. Decision: target variable (2026-12-18)
+
+**Target:** $y_t = \log(1 + casos_t)$, the same for every series (Brazil
+and the three robustness cities).
+
+**Why the log.** In raw cases the variability grows with the level:
+epidemic years are both higher and far more volatile (section 4: the
+yearly standard deviation is roughly proportional to the yearly mean,
+and across years it changes by a factor of about 1,000). On the log
+scale the difference between quiet and epidemic years shrinks to a
+factor of about 4. The log is not perfectly variance-stabilising (in
+epidemic years the seasonal swing stays larger even in log), but it
+makes the series usable for ARMA-type models, which assume a constant
+innovation variance. There are no zero weeks in the four series (section
+3), so `log(1 + x)` raises no problem.
+
+**Why cases and not incidence.** The population used by InfoDengue is
+not a yearly series: it takes one value from 2010 to 2022 and a second,
+lower value from 2023 (2022 census: -1.9% for Brazil, -1% to -5% for the
+cities). So log incidence is log cases shifted by a constant, plus an
+artificial jump upwards in 2023. Dividing by `pop` removes no real
+population growth and adds an artefact. This also closes the "2023
+population jumps" point left open in the cleaning: with a target in
+cases it does not affect the forecast. Limitation: the real population
+growth (about +6% between 2010 and 2022, i.e. about 0.06 in log) stays
+in the trend of the target; it is small compared with the seasonal and
+epidemic swings (2 to 3 log points).
+
+**Why not the weekly growth rate.** It is the first difference of the
+log target. Whether to difference is decided in Phase 2 (ACF, ADF test),
+not here.
+
+**Forecasts and evaluation.** Models are estimated and forecasts made on
+the log scale; errors are evaluated on cases. The back-transform
+$\exp(\hat y) - 1$ gives a **median** forecast, not a mean: this is
+stated in the report.
+
+### What the target has to live with
+
+-   **End-of-year reporting artefact.** In every series the last weeks
+    of December drop and week 1 rebounds (mean absolute weekly change
+    about 0.65 in log at week 1, against 0.1 to 0.2 in other weeks; also
+    high at week 52). The series does not fall back after week 1, so the
+    anomaly is the under-reported end of December, not week 1. The same
+    pattern in cities with unrelated epidemics points to notification
+    (holidays, notification year), not to epidemiology: a measurement
+    error ("observation imperfection" in Ch. 1). The data are **not
+    corrected**; we expect large residuals at week 1 and note that a
+    deterministic seasonality (one effect per week of the year) would
+    absorb this recurring pattern. One-off cases: a one-week spike at
+    the end of 2016, and a collapse at the end of 2021 followed by a
+    jump to about three times the December level in week 1 of 2022.
+-   **COVID-19.** 2020 and 2021 are low years for Brazil (1.5 and 0.9
+    million cases), but not lower than 2017-2018 (about 0.5 million).
+    Under-notification is possible but cannot be shown with these data.
+-   **Epidemic years and 2024.** Epidemics alternate irregularly with
+    quiet years (Brazil: 2013, 2015-2016, 2019, 2024; Belo Horizonte:
+    about every 3 years). 2024 is a record (about 10.5 million cases in
+    Brazil, 4 times a usual epidemic year) everywhere except Fortaleza.
+    Where 2024 goes (training, test or both scenarios) is still open.
+    The irregular alternation of regimes is the main argument for a
+    regime model as the complex model.
+-   **Seasonal timing.** The peak falls in weeks 8 to 19 every epidemic
+    year in Brazil, Sao Paulo and Belo Horizonte, so a fixed 52-week
+    season is adequate. Fortaleza peaks about 5 weeks later (weeks 14 to
+    25, Northeast rainy season). In quiet years the "peak week" has no
+    meaning.
+-   **Rising level since 2022.** The troughs of the Brazilian series
+    rise from about 8.5 to about 10 in log: to keep in mind for trend
+    and stationarity in Phase 2.
+-   **Imputed climate.** Weeks with more than 50% imputed climate form
+    two blocks common to all series (end of 2017, end of 2020), i.e. an
+    outage of the climate source, plus a few isolated weeks in Belo
+    Horizonte. They fall in the low season and are unrelated to the
+    cases. They do not affect the target; for a climate model they carry
+    climatology instead of the real climate, but they are few. For the
+    same reason, the Phase 5 comparison of errors on imputed vs observed
+    weeks will be weakly informative.
+
+### Open point
+
+**Sao Paulo** has almost no dengue until 2022 and then a structural
+break (2024 peak about 40 times its median peak). The training period
+sees almost only quiet years, so it is a hard robustness series: keep it
+as a case study of the break, or replace it with a city with a more
+regular history (Rio de Janeiro, Brasilia).
