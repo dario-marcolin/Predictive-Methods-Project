@@ -1,0 +1,56 @@
+---
+title: "05_modeling"
+output:  
+  html_document:
+    toc: true
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r}
+library(here)
+library(tidyverse)
+```
+
+### 1) Fetching data
+
+```{r}
+dengue_clean <- readRDS(here("data", "processed", "dengue_clean.rds"))
+```
+
+
+### 2) Preprocessing
+
+We decided to drop the 2026 observations as there were fewer observations.
+
+```{r}
+cs <- dengue_clean |>
+  filter(year < 2026) |>
+  group_by(geocode, municipio_nome, uf_code, year) |>
+  summarise(
+    cases = sum(casos),
+    pop  = median(pop),
+    tempmin = mean(tempmin),
+    tempmed = mean(tempmed),
+    tempmax = mean(tempmax),
+    umidmin = mean(umidmin),
+    umidmed = mean(umidmed),
+    umidmax = mean(umidmax),
+    share_imputed = mean(climate_imputed),
+    .groups = "drop"
+  ) |>
+  mutate(
+    log_cases = log1p(cases),            # target (log(1 + cases))
+    log_pop = log(pop),
+    uf = factor(uf_code)
+  )
+```
+
+### 3) train / test split
+
+train <- filter(cs, year == 2024)
+test  <- filter(cs, year == 2025)
+
+
+
