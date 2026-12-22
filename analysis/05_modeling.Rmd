@@ -8,9 +8,12 @@ editor_options:
     wrap: 72
 ---
 
+## Modeling cross-section
+
 ```{r}
 library(here)
 library(tidyverse)
+library(glmnet)
 ```
 
 ### 1) Fetching data
@@ -19,10 +22,10 @@ library(tidyverse)
 dengue_clean <- readRDS(here("data", "processed", "dengue_clean.rds"))
 ```
 
-
 ### 2) Preprocessing
 
-We decided to drop the 2026 observations as there were fewer observations.
+We decided to drop the 2026 observations as there were fewer
+observations.
 
 ```{r}
 cs <- dengue_clean |>
@@ -49,8 +52,148 @@ cs <- dengue_clean |>
 
 ### 3) train / test split
 
+```{r}
 train <- filter(cs, year == 2024)
 test  <- filter(cs, year == 2025)
+```
 
+### 4) Cross-section modeling
 
+#### Linear regression with OLS
 
+```{r}
+# Baseline 1: predict the training mean
+m1 <- lm(log_cases ~ 1, data = train)
+```
+
+Predicting with the intercept is equivalent to computing the mean of the
+log cases.
+
+```{r}
+summary(m1)
+```
+
+```{r}
+# Baseline 2: only population
+m_pop <- lm(log_cases ~ log_pop, data = train)
+```
+
+All predictors are statistically significant.
+
+```{r}
+summary(m_pop)
+```
+
+```{r}
+anova(m1, m_pop) # fisher test
+```
+
+```{r}
+# Model 3: population + climate
+m_clim <- lm(log_cases ~ log_pop + tempmin + tempmed + tempmax +
+               umidmin + umidmed + umidmax, data = train)
+```
+
+All predictors are statistically significant.
+
+```{r}
+summary(m_clim)
+```
+
+A Fisher test allows us to test the whole set of additional factors
+instead of each one testes individually. It turns out that the
+unrestricted model is significant.
+
+```{r}
+anova(m_pop, m_clim)
+```
+
+```{r}
+# Model 4: population + climate + state
+m_full <- lm(log_cases ~ log_pop + tempmin + tempmed + tempmax +
+               umidmin + umidmed + umidmax + uf, data = train)
+```
+
+```{r}
+summary(m_full)
+```
+
+```{r}
+anova(m_clim, m_full)
+```
+
+#### Lasso model
+
+```{r}
+x <- model.matrix(log_cases ~ log_pop + tempmin + tempmed + tempmax + umidmin + umidmed + umidmax + uf, data = train)[, -1]
+y <- train$log_cases
+```
+
+```{r}
+set.seed(123)
+cv_fit <- cv.glmnet(x, y, alpha = 1)
+plot(cv_fit)
+```
+
+The optimal lambda is chosen thanks to a cross validation to minimize
+the bias.
+
+```{r}
+best_lambda <- cv_fit$lambda.min      # minimizes CV error
+sparser_lambda <- cv_fit$lambda.1se   # simpler model within 1 SE
+```
+
+Inspection of the non-zero coefficients : there are 34 remaining.
+
+```{r}
+coef(cv_fit, s = best_lambda)
+```
+
+### 5) Evaluation
+
+```{r}
+test <- filter(test, uf %in% unique(train$uf)) 
+mse <- function(y, pred) mean((y - pred)^2)
+mae <- function(y, pred) mean(abs(y - pred))
+```
+
+Linear regression with OLS
+
+```{r}
+evaluation_linear_reg <- tibble(
+  model = c("Mean", "Population", "Pop + climate", "Pop + climate + state"),
+  mse = c(
+    mse(test$log_cases, predict(m1, test)),
+    mse(test$log_cases, predict(m_pop,  test)),
+    mse(test$log_cases, predict(m_clim, test)),
+    mse(test$log_cases, predict(m_full, test))),
+  mae = c(
+    mae(test$log_cases, predict(m1, test)),
+    mae(test$log_cases, predict(m_pop, test)),
+    mae(test$log_cases, predict(m_clim, test)),
+    mae(test$log_cases, predict(m_full, test)))
+  ) |>
+  mutate(rmse = sqrt(mse))
+```
+
+```{r}
+evaluation_linear_reg
+```
+
+Ridge
+
+```{r}
+preds <- predict(cv_fit, newx = x, s = best_lambda)
+```
+
+```{r}
+results_lasso <- tibble(
+  mse = mse(test$log_cases, preds),
+  mae = mae(test$log_cases, preds),
+) %>%
+  mutate(rmse = sqrt(mse))
+```
+
+```{r}
+results_lasso
+```
