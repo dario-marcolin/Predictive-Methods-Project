@@ -180,10 +180,13 @@ evaluation_linear_reg <- tibble(
 evaluation_linear_reg
 ```
 
-Ridge
+Lasso
 
 ```{r}
-preds <- predict(cv_fit, newx = x, s = best_lambda)
+# FIX: build the design matrix from the TEST data (it used the train matrix x)
+x_test <- model.matrix(log_cases ~ log_pop + tempmin + tempmed + tempmax + umidmin + umidmed + umidmax + uf, data = test)[, -1]
+stopifnot(ncol(x_test) == ncol(x))   # same columns as the training matrix
+preds <- predict(cv_fit, newx = x_test, s = best_lambda)
 ```
 
 ```{r}

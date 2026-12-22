@@ -1,0 +1,309 @@
+---
+title: "analysis/06_modeling_advanced.Rmd"
+output: html_document
+date: "2026-12-22"
+---
+
+## Advanced cross-section modeling
+
+Same design as `05_modeling.Rmd`: one row per municipality and year, train
+on 2024, test on 2025, target `log(1 + cases)`. New here: `share_receptive`,
+three tree-based models (decision tree, random forest, gradient boosting)
+and one results table shared by all models. Hyperparameters are chosen
+on the training data only (cross-validation or out-of-bag error); the
+test year is used once, for the final evaluation.
+
+```{r setup, message=FALSE}
+library(here)
+library(tidyverse)
+library(rpart)
+library(rpart.plot)
+library(ranger)
+library(xgboost)
+```
+
+### 1) Data
+
+```{r}
+dengue_clean <- readRDS(here("data", "processed", "dengue_clean.rds"))
+
+cs <- dengue_clean |>
+  filter(year < 2026) |>
+  group_by(geocode, municipio_nome, uf_code, year) |>
+  summarise(
+    cases = sum(casos),
+    pop = median(pop),
+    tempmin = mean(tempmin),
+    tempmed = mean(tempmed),
+    tempmax = mean(tempmax),
+    umidmin = mean(umidmin),
+    umidmed = mean(umidmed),
+    umidmax = mean(umidmax),
+    share_receptive = mean(receptivo),
+    share_imputed = mean(climate_imputed),
+    .groups = "drop"
+  ) |>
+  mutate(
+    log_cases = log1p(cases),
+    log_pop = log(pop),
+    uf = factor(uf_code)
+  )
+```
+
+### 2) Train / test split
+
+```{r}
+train <- filter(cs, year == 2024)
+test  <- filter(cs, year == 2025)
+test  <- filter(test, uf %in% unique(train$uf))
+
+c(train = nrow(train), test = nrow(test))
+```
+
+### 3) Metrics and reference models
+
+```{r}
+metrics <- function(name, y, pred) {
+  tibble(model = name,
+         mse = mean((y - pred)^2),
+         mae = mean(abs(y - pred))) |>
+    mutate(rmse = sqrt(mse))
+}
+
+f_base <- log_cases ~ log_pop + tempmin + tempmed + tempmax +
+  umidmin + umidmed + umidmax + uf
+f_rec  <- update(f_base, . ~ . + share_receptive)
+
+m_ols     <- lm(f_base, data = train)
+m_ols_rec <- lm(f_rec,  data = train)
+
+results <- bind_rows(
+  metrics("Mean",                    test$log_cases, mean(train$log_cases)),
+  metrics("OLS (pop+climate+state)", test$log_cases, predict(m_ols, test)),
+  metrics("OLS + receptivity",       test$log_cases, predict(m_ols_rec, test))
+)
+results
+```
+
+### 4) Decision tree
+
+We grow a large tree, then prune it at the complexity parameter (cp)
+with the lowest cross-validated error.
+
+```{r}
+set.seed(123)
+tree_full <- rpart(f_rec, data = train, method = "anova",
+                   control = rpart.control(cp = 0.0005, minsplit = 20, xval = 10))
+plotcp(tree_full)
+```
+
+```{r}
+best_cp <- tree_full$cptable[which.min(tree_full$cptable[, "xerror"]), "CP"]
+tree_pruned <- prune(tree_full, cp = best_cp)
+best_cp
+```
+
+```{r}
+rpart.plot(tree_pruned)
+```
+
+```{r}
+pred_tree <- predict(tree_pruned, test)
+results <- bind_rows(results,
+  metrics("Decision tree (pruned)", test$log_cases, pred_tree))
+```
+
+### 5) Random forest
+
+A random forest averages many trees grown on bootstrap samples. The
+number of variables tried at each split (`mtry`) is chosen with the
+out-of-bag error, which uses only the training data.
+
+```{r}
+mtry_grid <- c(2, 3, 5, 7, 9)
+rf_oob <- map_dbl(mtry_grid, function(m) {
+  set.seed(123)
+  ranger(f_rec, data = train, num.trees = 500, mtry = m,
+         min.node.size = 5)$prediction.error
+})
+tibble(mtry = mtry_grid, oob_mse = rf_oob)
+```
+
+```{r}
+best_mtry <- mtry_grid[which.min(rf_oob)]
+set.seed(123)
+rf <- ranger(f_rec, data = train, num.trees = 500, mtry = best_mtry,
+             min.node.size = 5, importance = "permutation")
+best_mtry
+```
+
+```{r}
+pred_rf <- predict(rf, data = test)$predictions
+results <- bind_rows(results,
+  metrics("Random forest", test$log_cases, pred_rf))
+```
+
+### 6) Gradient boosting (XGBoost)
+
+Boosting builds trees one after another, each correcting the errors of
+the previous ones. The number of trees is chosen with 5-fold
+cross-validation on the training data.
+
+```{r}
+x_train <- model.matrix(f_rec, data = train)[, -1]
+x_test  <- model.matrix(f_rec, data = test)[, -1]
+stopifnot(ncol(x_train) == ncol(x_test))
+
+dtrain <- xgb.DMatrix(data = x_train, label = train$log_cases)
+dtest  <- xgb.DMatrix(data = x_test)
+
+params <- list(objective = "reg:squarederror", eta = 0.05, max_depth = 4,
+               subsample = 0.8, colsample_bytree = 0.8)
+```
+
+```{r}
+set.seed(123)
+cv_xgb <- xgb.cv(params = params, data = dtrain, nrounds = 1000, nfold = 5,
+                 early_stopping_rounds = 30, verbose = 0)
+best_iter <- which.min(cv_xgb$evaluation_log$test_rmse_mean)
+best_iter
+```
+
+```{r}
+set.seed(123)
+bst <- xgb.train(params = params, data = dtrain, nrounds = best_iter)
+pred_xgb <- predict(bst, dtest)
+results <- bind_rows(results,
+  metrics("Gradient boosting", test$log_cases, pred_xgb))
+```
+
+### 7) Final comparison
+
+```{r}
+results |> arrange(rmse)
+```
+
+```{r}
+ggplot(results, aes(x = reorder(model, -rmse), y = rmse)) +
+  geom_col() +
+  coord_flip() +
+  labs(x = NULL, y = "RMSE on 2025 (log scale)")
+```
+
+### 8) Variable importance
+
+Importance is rescaled to sum to 100 for each model so they can be
+compared. The state dummies are grouped under `uf`.
+
+```{r}
+imp_tree <- tibble(variable = names(tree_pruned$variable.importance),
+                   importance = tree_pruned$variable.importance)
+imp_rf   <- tibble(variable = names(rf$variable.importance),
+                   importance = rf$variable.importance)
+imp_xgb  <- xgb.importance(model = bst) |>
+  as_tibble() |>
+  mutate(variable = ifelse(str_starts(Feature, "uf"), "uf", Feature)) |>
+  group_by(variable) |>
+  summarise(importance = sum(Gain), .groups = "drop")
+
+bind_rows(
+  mutate(imp_tree, model = "Decision tree"),
+  mutate(imp_rf,   model = "Random forest"),
+  mutate(imp_xgb,  model = "Gradient boosting")
+) |>
+  group_by(model) |>
+  mutate(importance = 100 * importance / sum(importance)) |>
+  ungroup() |>
+  pivot_wider(names_from = model, values_from = importance) |>
+  arrange(desc(`Random forest`)) |>
+  mutate(across(where(is.numeric), ~ round(.x, 1)))
+```
+
+### 9) Error on municipalities with imputed climate
+
+```{r}
+test |>
+  transmute(log_cases,
+            imputed = share_imputed > 0,
+            ols  = predict(m_ols_rec, test),
+            tree = pred_tree,
+            rf   = pred_rf,
+            xgb  = pred_xgb) |>
+  pivot_longer(c(ols, tree, rf, xgb), names_to = "model", values_to = "pred") |>
+  group_by(model, imputed) |>
+  summarise(n = n(), mse = mean((log_cases - pred)^2), .groups = "drop") |>
+  arrange(model, imputed)
+```
+
+### 9b) Does climate help?
+
+We refit the random forest and gradient boosting using only population
+and state (no climate variables, no receptivity), and compare them with
+the versions that use climate.
+
+```{r}
+f_noclim <- log_cases ~ log_pop + uf
+
+# Random forest without climate
+set.seed(123)
+rf_noclim <- ranger(f_noclim, data = train, num.trees = 500, mtry = 2,
+                    min.node.size = 5)
+pred_rf_noclim <- predict(rf_noclim, data = test)$predictions
+
+# Gradient boosting without climate
+xn_train <- model.matrix(f_noclim, data = train)[, -1]
+xn_test  <- model.matrix(f_noclim, data = test)[, -1]
+dtrain_n <- xgb.DMatrix(data = xn_train, label = train$log_cases)
+dtest_n  <- xgb.DMatrix(data = xn_test)
+
+set.seed(123)
+cv_n <- xgb.cv(params = params, data = dtrain_n, nrounds = 1000, nfold = 5,
+               early_stopping_rounds = 30, verbose = 0)
+iter_n <- which.min(cv_n$evaluation_log$test_rmse_mean)
+set.seed(123)
+bst_n <- xgb.train(params = params, data = dtrain_n, nrounds = iter_n)
+pred_xgb_noclim <- predict(bst_n, dtest_n)
+```
+
+```{r}
+bind_rows(
+  metrics("Random forest, no climate",       test$log_cases, pred_rf_noclim),
+  metrics("Random forest, with climate",     test$log_cases, pred_rf),
+  metrics("Gradient boosting, no climate",   test$log_cases, pred_xgb_noclim),
+  metrics("Gradient boosting, with climate", test$log_cases, pred_xgb)
+)
+```
+### 10) Conclusion
+
+**Best model.** Gradient boosting has the lowest test error on 2025
+(MSE 2.23, RMSE 1.49 on the log scale). The random forest follows
+(MSE 2.54), then OLS (about 2.6 on the municipalities with observed
+climate), and the single pruned tree is slightly worse than OLS (about
+2.7). Non-linear ensembles help, but boosting is the only one with a
+clear gain (about 14% lower MSE than OLS).
+
+**Remaining error.** An RMSE of about 1.5 on the log scale means that a
+typical prediction is off by a factor of about 4.5. Yearly dengue totals
+depend on factors that are not in our data.
+
+**Does climate help?** Yes, a lot. Removing the climate variables raises
+the error of the random forest by about 40% (MSE 2.54 to 3.63) and that
+of gradient boosting by about 76% (MSE 2.23 to 3.93). Part of this gain
+may come from climate acting as a geographic marker within each state,
+and not only from a weather effect.
+
+**Imputed climate.** Only 3 municipalities have imputed climate in 2025,
+so the test says nothing about the imputation.
+
+**Do we need more weather data?** Probably yes, because climate is one of
+the strongest predictors. Merging more temperature and humidity data of
+the same kind is unlikely to help much. The most promising additions are
+**rainfall**, which is not in our data, and **seasonal or lagged climate**
+(for example, the mean temperature of the rainy season) instead of
+yearly means. The merged variables must be aggregated by municipality and
+year to match the cross-section, and the benefit should be tested with
+the same split by adding them to the models and comparing the test error.
+
+**Limits.** One training year (2024, a record epidemic year) and one test
+year (2025); the same municipalities appear in both; yearly means hide
+the timing of the weather.
